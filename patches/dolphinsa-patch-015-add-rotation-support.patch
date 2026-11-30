@@ -1,0 +1,252 @@
+diff --git a/Source/Core/Core/Config/GraphicsSettings.cpp b/Source/Core/Core/Config/GraphicsSettings.cpp
+index 497adf0..65d837a 100644
+--- a/Source/Core/Core/Config/GraphicsSettings.cpp
++++ b/Source/Core/Core/Config/GraphicsSettings.cpp
+@@ -19,6 +19,7 @@ const Info<int> GFX_ADAPTER{{System::GFX, "Hardware", "Adapter"}, 0};
+ // Graphics.Settings
+ 
+ const Info<bool> GFX_WIDESCREEN_HACK{{System::GFX, "Settings", "wideScreenHack"}, false};
++const Info<int> GFX_DISPLAY_ROTATION{{System::GFX, "Settings", "DisplayRotation"}, 0};
+ const Info<AspectMode> GFX_ASPECT_RATIO{{System::GFX, "Settings", "AspectRatio"}, AspectMode::Auto};
+ const Info<int> GFX_CUSTOM_ASPECT_RATIO_WIDTH{{System::GFX, "Settings", "CustomAspectRatioWidth"},
+                                               1};
+diff --git a/Source/Core/Core/Config/GraphicsSettings.h b/Source/Core/Core/Config/GraphicsSettings.h
+index ecb6cb5..22cadc1 100644
+--- a/Source/Core/Core/Config/GraphicsSettings.h
++++ b/Source/Core/Core/Config/GraphicsSettings.h
+@@ -32,6 +32,7 @@ extern const Info<int> GFX_ADAPTER;
+ 
+ extern const Info<bool> GFX_WIDESCREEN_HACK;
+ extern const Info<AspectMode> GFX_ASPECT_RATIO;
++extern const Info<int> GFX_DISPLAY_ROTATION;
+ extern const Info<int> GFX_CUSTOM_ASPECT_RATIO_WIDTH;
+ extern const Info<int> GFX_CUSTOM_ASPECT_RATIO_HEIGHT;
+ extern const Info<AspectMode> GFX_SUGGESTED_ASPECT_RATIO;
+diff --git a/Source/Core/VideoCommon/OnScreenUI.cpp b/Source/Core/VideoCommon/OnScreenUI.cpp
+index 209e96c..bdb4bdb 100644
+--- a/Source/Core/VideoCommon/OnScreenUI.cpp
++++ b/Source/Core/VideoCommon/OnScreenUI.cpp
+@@ -33,6 +33,8 @@
+ 
+ #include <inttypes.h>
+ #include <mutex>
++#include <vector>
++#include <algorithm>
+ 
+ #include <imgui.h>
+ #include <implot.h>
+@@ -205,6 +207,8 @@ void OnScreenUI::BeginImGuiFrameUnlocked(u32 width, u32 height)
+   ImGuiIO& io = ImGui::GetIO();
+   io.DisplaySize =
+       ImVec2(static_cast<float>(m_backbuffer_width), static_cast<float>(m_backbuffer_height));
++  if (g_ActiveConfig.IsDisplayQuarterTurn())
++    std::swap(io.DisplaySize.x, io.DisplaySize.y);
+   io.DeltaTime = time_diff_secs;
+ 
+   ImGui::NewFrame();
+@@ -232,6 +236,18 @@ void OnScreenUI::DrawImGui()
+   g_gfx->SetSamplerState(0, RenderState::GetPointSamplerState());
+   g_vertex_manager->UploadUtilityUniforms(&ubo, sizeof(ubo));
+ 
++  const int rotation = g_ActiveConfig.display_rotation;
++  const auto rotate = [this, rotation](ImVec2 p) -> ImVec2 {
++    switch (rotation)
++    {
++    case 90: return {static_cast<float>(m_backbuffer_width) - p.y, p.x};
++    case 180: return {static_cast<float>(m_backbuffer_width) - p.x,
++                      static_cast<float>(m_backbuffer_height) - p.y};
++    case 270: return {p.y, static_cast<float>(m_backbuffer_height) - p.x};
++    default: return p;
++    }
++  };
++  std::vector<ImDrawVert> rotated_vertices;
+   for (int i = 0; i < draw_data->CmdListsCount; i++)
+   {
+     const ImDrawList* cmdlist = draw_data->CmdLists[i];
+@@ -239,7 +255,15 @@ void OnScreenUI::DrawImGui()
+       return;
+ 
+     u32 base_vertex, base_index;
+-    g_vertex_manager->UploadUtilityVertices(cmdlist->VtxBuffer.Data, sizeof(ImDrawVert),
++    const ImDrawVert* vertices = cmdlist->VtxBuffer.Data;
++    if (rotation != 0)
++    {
++      rotated_vertices.assign(vertices, vertices + cmdlist->VtxBuffer.Size);
++      for (auto& vertex : rotated_vertices)
++        vertex.pos = rotate(vertex.pos);
++      vertices = rotated_vertices.data();
++    }
++    g_vertex_manager->UploadUtilityVertices(vertices, sizeof(ImDrawVert),
+                                             cmdlist->VtxBuffer.Size, cmdlist->IdxBuffer.Data,
+                                             cmdlist->IdxBuffer.Size, &base_vertex, &base_index);
+ 
+@@ -251,10 +275,12 @@ void OnScreenUI::DrawImGui()
+         continue;
+       }
+ 
++      const ImVec2 a = rotate({cmd.ClipRect.x, cmd.ClipRect.y});
++      const ImVec2 b = rotate({cmd.ClipRect.z, cmd.ClipRect.w});
+       g_gfx->SetScissorRect(g_gfx->ConvertFramebufferRectangle(
+           MathUtil::Rectangle<int>(
+-              static_cast<int>(cmd.ClipRect.x), static_cast<int>(cmd.ClipRect.y),
+-              static_cast<int>(cmd.ClipRect.z), static_cast<int>(cmd.ClipRect.w)),
++              static_cast<int>(std::min(a.x, b.x)), static_cast<int>(std::min(a.y, b.y)),
++              static_cast<int>(std::max(a.x, b.x)), static_cast<int>(std::max(a.y, b.y))),
+           g_gfx->GetCurrentFramebuffer()));
+       g_gfx->SetTexture(0, reinterpret_cast<const AbstractTexture*>(cmd.GetTexID()));
+       g_gfx->DrawIndexed(base_index, cmd.ElemCount, base_vertex);
+@@ -584,7 +610,13 @@ void OnScreenUI::SetMousePos(float x, float y)
+ {
+   auto lock = GetImGuiLock();
+ 
+-  ImGui::GetIO().AddMousePosEvent(x, y);
++  switch (g_ActiveConfig.display_rotation)
++  {
++  case 90: ImGui::GetIO().AddMousePosEvent(y, m_backbuffer_width - x); break;
++  case 180: ImGui::GetIO().AddMousePosEvent(m_backbuffer_width - x, m_backbuffer_height - y); break;
++  case 270: ImGui::GetIO().AddMousePosEvent(m_backbuffer_height - y, x); break;
++  default: ImGui::GetIO().AddMousePosEvent(x, y); break;
++  }
+ }
+ 
+ void OnScreenUI::SetMousePress(u32 button_mask)
+diff --git a/Source/Core/VideoCommon/PostProcessing.cpp b/Source/Core/VideoCommon/PostProcessing.cpp
+index b4e80e4..ff6283a 100644
+--- a/Source/Core/VideoCommon/PostProcessing.cpp
++++ b/Source/Core/VideoCommon/PostProcessing.cpp
+@@ -598,8 +598,24 @@ void PostProcessing::BlitFromTexture(const MathUtil::Rectangle<int>& dst,
+     g_vertex_manager->UploadUtilityUniforms(uniform_staging_buffer->data(),
+                                             static_cast<u32>(uniform_staging_buffer->size()));
+ 
++    const auto* framebuffer = g_gfx->GetCurrentFramebuffer();
++    const int width = framebuffer->GetRect().GetWidth();
++    const int height = framebuffer->GetRect().GetHeight();
++    auto rotated_dst = dst;
++    switch (g_ActiveConfig.display_rotation)
++    {
++    case 90:
++      rotated_dst = {width - dst.bottom, dst.left, width - dst.top, dst.right};
++      break;
++    case 180:
++      rotated_dst = {width - dst.right, height - dst.bottom, width - dst.left, height - dst.top};
++      break;
++    case 270:
++      rotated_dst = {dst.top, height - dst.right, dst.bottom, height - dst.left};
++      break;
++    }
+     g_gfx->SetViewportAndScissor(
+-        g_gfx->ConvertFramebufferRectangle(dst, g_gfx->GetCurrentFramebuffer()));
++        g_gfx->ConvertFramebufferRectangle(rotated_dst, g_gfx->GetCurrentFramebuffer()));
+     g_gfx->SetPipeline(final_pipeline);
+     g_gfx->Draw(0, 3);
+   }
+@@ -637,6 +653,7 @@ std::string PostProcessing::GetUniformBufferHeader(bool user_post_process) const
+   ss << "  int hdr_output;\n";
+   ss << "  float hdr_paper_white_nits;\n";
+   ss << "  float hdr_sdr_white_nits;\n";
++  ss << "  int display_rotation;\n";
+ 
+   if (user_post_process)
+   {
+@@ -789,7 +806,16 @@ static std::string GetVertexShaderBody()
+   ss << "void main() {\n";
+   ss << "  v_tex0 = float3(float((id << 1) & 2), float(id & 2), 0.0f);\n";
+   ss << "  opos = float4(v_tex0.xy * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f), 0.0f, 1.0f);\n";
+-  ss << "  v_tex0 = float3(src_rect.xy + (src_rect.zw * v_tex0.xy), float(src_layer));\n";
++  // Rotate sampling coordinates, not the fullscreen triangle.
++  ss << "  float2 uv = v_tex0.xy;\n";
++  if (g_backend_info.api_type == APIType::OpenGL)
++    ss << "  if (display_rotation == 90) uv = float2(1.0f - v_tex0.y, v_tex0.x);\n"
++          "  else if (display_rotation == 270) uv = float2(v_tex0.y, 1.0f - v_tex0.x);\n";
++  else
++    ss << "  if (display_rotation == 90) uv = float2(v_tex0.y, 1.0f - v_tex0.x);\n"
++          "  else if (display_rotation == 270) uv = float2(1.0f - v_tex0.y, v_tex0.x);\n";
++  ss << "  if (display_rotation == 180) uv = float2(1.0f, 1.0f) - v_tex0.xy;\n";
++  ss << "  v_tex0 = float3(src_rect.xy + (src_rect.zw * uv), float(src_layer));\n";
+ 
+   // Vulkan Y needs to be inverted on every pass
+   if (g_backend_info.api_type == APIType::Vulkan)
+@@ -856,6 +882,7 @@ struct BuiltinUniforms
+   s32 hdr_output;
+   float hdr_paper_white_nits;
+   float hdr_sdr_white_nits;
++  s32 display_rotation;
+ };
+ 
+ size_t PostProcessing::CalculateUniformsSize(bool user_post_process) const
+@@ -912,6 +939,7 @@ void PostProcessing::FillUniformBuffer(const MathUtil::Rectangle<int>& src,
+   builtin_uniforms.hdr_paper_white_nits = g_ActiveConfig.color_correction.fHDRPaperWhiteNits;
+   // A value of 1 1 1 usually matches 80 nits in HDR
+   builtin_uniforms.hdr_sdr_white_nits = 80.f;
++  builtin_uniforms.display_rotation = intermediary_buffer ? 0 : g_ActiveConfig.display_rotation;
+ 
+   std::memcpy(buffer, &builtin_uniforms, sizeof(builtin_uniforms));
+   buffer += sizeof(builtin_uniforms);
+diff --git a/Source/Core/VideoCommon/Present.cpp b/Source/Core/VideoCommon/Present.cpp
+index 41d05f3..5370756 100644
+--- a/Source/Core/VideoCommon/Present.cpp
++++ b/Source/Core/VideoCommon/Present.cpp
+@@ -492,6 +492,8 @@ float Presenter::CalculateDrawAspectRatio(bool allow_stretch) const
+   {
+     resulting_aspect_ratio =
+         (static_cast<float>(m_backbuffer_width) / static_cast<float>(m_backbuffer_height));
++    if (g_ActiveConfig.IsDisplayQuarterTurn())
++      resulting_aspect_ratio = 1.0f / resulting_aspect_ratio;
+   }
+   else
+   {
+@@ -743,8 +745,9 @@ void Presenter::UpdateDrawRectangle()
+   }
+ 
+   // The rendering window size
+-  const float win_width = static_cast<float>(m_backbuffer_width);
+-  const float win_height = static_cast<float>(m_backbuffer_height);
++  const bool quarter_turn = g_ActiveConfig.IsDisplayQuarterTurn();
++  const float win_width = static_cast<float>(quarter_turn ? m_backbuffer_height : m_backbuffer_width);
++  const float win_height = static_cast<float>(quarter_turn ? m_backbuffer_width : m_backbuffer_height);
+   const float win_aspect_ratio = win_width / win_height;
+ 
+   // FIXME: this breaks at very low widget sizes
+@@ -942,8 +945,10 @@ void Presenter::Present(PresentInfo* present_info)
+     // Adjust the source rectangle instead of using an oversized viewport to render the XFB.
+     MathUtil::Rectangle<int> render_target_rc = GetTargetRectangle();
+     MathUtil::Rectangle<int> render_source_rc = AdjustForCustomCrop(m_xfb_rect);
+-    AdjustRectanglesToFitBounds(&render_target_rc, &render_source_rc, m_backbuffer_width,
+-                                m_backbuffer_height);
++    const bool quarter_turn = g_ActiveConfig.IsDisplayQuarterTurn();
++    AdjustRectanglesToFitBounds(&render_target_rc, &render_source_rc,
++                                quarter_turn ? m_backbuffer_height : m_backbuffer_width,
++                                quarter_turn ? m_backbuffer_width : m_backbuffer_height);
+     RenderXFBToScreen(render_target_rc, m_xfb_entry->texture.get(), render_source_rc);
+   }
+ 
+diff --git a/Source/Core/VideoCommon/VideoConfig.cpp b/Source/Core/VideoCommon/VideoConfig.cpp
+index 13a5a59..08081cb 100644
+--- a/Source/Core/VideoCommon/VideoConfig.cpp
++++ b/Source/Core/VideoCommon/VideoConfig.cpp
+@@ -87,6 +87,9 @@ void VideoConfig::Refresh()
+ 
+   bWidescreenHack = Config::Get(Config::GFX_WIDESCREEN_HACK);
+   aspect_mode = Config::Get(Config::GFX_ASPECT_RATIO);
++  display_rotation = Config::Get(Config::GFX_DISPLAY_ROTATION);
++  if (display_rotation != 90 && display_rotation != 180 && display_rotation != 270)
++    display_rotation = 0;
+   custom_aspect_width = Config::Get(Config::GFX_CUSTOM_ASPECT_RATIO_WIDTH);
+   custom_aspect_height = Config::Get(Config::GFX_CUSTOM_ASPECT_RATIO_HEIGHT);
+   suggested_aspect_mode = Config::Get(Config::GFX_SUGGESTED_ASPECT_RATIO);
+diff --git a/Source/Core/VideoCommon/VideoConfig.h b/Source/Core/VideoCommon/VideoConfig.h
+index d686135..caa09b8 100644
+--- a/Source/Core/VideoCommon/VideoConfig.h
++++ b/Source/Core/VideoCommon/VideoConfig.h
+@@ -199,6 +199,11 @@ struct VideoConfig final
+   bool bVSyncActive = false;
+   bool bWidescreenHack = false;
+   AspectMode aspect_mode{};
++  int display_rotation = 0;
++  bool IsDisplayQuarterTurn() const
++  {
++    return display_rotation == 90 || display_rotation == 270;
++  }
+   int custom_aspect_width = 1;
+   int custom_aspect_height = 1;
+   AspectMode suggested_aspect_mode{};
