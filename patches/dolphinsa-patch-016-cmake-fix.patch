@@ -1,0 +1,12 @@
+diff --git a/CMake/DolphinDisableWarnings.cmake b/CMake/DolphinDisableWarnings.cmake
+--- a/CMake/DolphinDisableWarnings.cmake
++++ b/CMake/DolphinDisableWarnings.cmake
+@@ -1,5 +1,8 @@
+ function(dolphin_disable_warnings target)
+   get_target_property(target_flags ${target} COMPILE_OPTIONS)
++  if(NOT target_flags)
++    set(target_flags "")
++  endif()
+   set(new_flags)
+   foreach(flag IN LISTS target_flags)
+     # all warning flags start with "/W" or "/w" or "-W" or "-w"

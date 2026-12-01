@@ -85,6 +85,13 @@ PGO_SHA256="d67070aa0e86490272eedf02e98e3f3ab67ee0c2095ac62e4b17b340b97c66c2"
              mkdir build
              cd build
 
+             cc="${CLANG_CC:-/usr/bin/clang}"
+             cxx="${CLANG_CXX:-/usr/bin/clang++}"
+             llvm_bin="$(dirname "$cc")"
+
+             dflags="-march=armv8-a -mtune=cortex-a55 -moutline-atomics"
+             dflags+=" -fprofile-use=$cur_wd/dolphin/dolphin.profdata"
+
              cmake -DENABLE_HEADLESS=ON \
              -DENABLE_EGL=ON \
              -DENABLE_EVDEV=ON \
@@ -97,6 +104,14 @@ PGO_SHA256="d67070aa0e86490272eedf02e98e3f3ab67ee0c2095ac62e4b17b340b97c66c2"
              -DENABLE_QT=OFF \
              -DENABLE_NOGUI=ON \
              -DCMAKE_BUILD_TYPE=Release \
+             -DCMAKE_C_COMPILER="$cc" \
+             -DCMAKE_CXX_COMPILER="$cxx" \
+             -DCMAKE_AR="$llvm_bin/llvm-ar" \
+             -DCMAKE_RANLIB="$llvm_bin/llvm-ranlib" \
+             -DCMAKE_C_FLAGS="$dflags" \
+             -DCMAKE_CXX_FLAGS="$dflags" \
+             -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld" \
+             -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=lld" \
              -DDISTRIBUTOR="dArkOS" \
              -DENABLE_ALSA=ON \
              -DENABLE_CLI_TOOL=OFF \
