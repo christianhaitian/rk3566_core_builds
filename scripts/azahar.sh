@@ -66,11 +66,11 @@ NANO="8d68e5ecaab"
 # clang 18), 44% of its counts are on functions whose code differs here, and
 # clang drops those. Ours names file-local functions by the path of their
 # source, so its paths are those of this tree in the image build's chroot,
-# /home/ark/rk3562_core_builds/azahar (they carry 6% of the merged counts;
+# /home/ark/rk3566_core_builds/azahar (they carry 6% of the merged counts;
 # with the training tree's paths a chroot build lost them). A new profile
 # changes this line, so the recipe's cache key changes with it.
-PGO="pgo/azahar-nano-merged-20261020.profdata.gz"
-PGO_SHA256="6709d16b1345ec79ce3a91b842b6cf435093f530c93fd592a755cd5a61888df0"
+PGO="pgo/azahar-nano-2127-20261127.profdata.gz"
+PGO_SHA256="6bc737fde2393867de0f22a49b6ab7c5e231de22b1111a262903526141c82b2a"
 
 	# Libretro Azahar (Nintendo 3DS) build
 	if [[ "$var" == "azahar" ]] && [[ "$bitness" == "64" ]]; then
@@ -137,8 +137,8 @@ PGO_SHA256="6709d16b1345ec79ce3a91b842b6cf435093f530c93fd592a755cd5a61888df0"
 		-DENABLE_TESTS=OFF \
 		-DENABLE_LTO=OFF \
 		-DCITRA_WARNINGS_AS_ERRORS=OFF \
-		-DCMAKE_C_FLAGS="${pgo_flags}" \
-		-DCMAKE_CXX_FLAGS="-DUSING_GLES ${pgo_flags}"
+		-DCMAKE_C_FLAGS="-mcpu=cortex-a55 -O3 ${pgo_flags}" \
+		-DCMAKE_CXX_FLAGS="-DUSING_GLES -mcpu=cortex-a55 -O3 ${pgo_flags}"
 	  ninja -j$(nproc) citra_libretro
 
 	  if [[ $? != "0" ]]; then
