@@ -90,7 +90,7 @@ fi
                -DSDL_DUMMYVIDEO=OFF \
                -DSDL_DUMMYAUDIO=OFF \
                -DSDL_DISKAUDIO=OFF \
-               -DSDL_VULKAN=OFF \
+               -DSDL_VULKAN=ON \
                -DSDL_GPU=ON \
                -DSDL_RENDER_GPU=ON \
                -DSDL_UNIX_CONSOLE_BUILD=ON
