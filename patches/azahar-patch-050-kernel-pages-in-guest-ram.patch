@@ -1,0 +1,170 @@
+dArkOS: the 3DS kernel's configuration memory and shared page in the guest RAM memfd
+
+From the same GammaOS work (azahar-nano nce-inproc c091424e, "Kernel pages in the guest RAM file";
+gammaosnext's azahar-kpages-neon-src.diff without its NEON cover counts, which need GammaOS's
+rasterizer cache that our tree does not carry), on top of azahar-patch-049.
+
+The two pages (0x1FF80000 and 0x1FF81000) were members of their handlers, outside 000's guest RAM
+memfd, so neither the fastmem view nor native execution could map them, and every guest read of the
+shared page (most games poll it) left native code with a fault. Now the memfd is two pages longer and
+each handler's page is a reference into those pages (Memory::KernelPageInGuestRam); the views map
+them like RAM. GammaOS on the RG52 Mini: guest fault exits went from 250-390 a second to 0. Save
+states are unchanged: the handlers still serialize their page.
+
+diff --git a/src/core/hle/kernel/config_mem.cpp b/src/core/hle/kernel/config_mem.cpp
+index 43b755ac21ed5204369f10c4ea0fc743cb34fda8..3363c9ea7dddd2a08ceb524e923657aa578e55b0 100644
+--- a/src/core/hle/kernel/config_mem.cpp
++++ b/src/core/hle/kernel/config_mem.cpp
+@@ -11,7 +11,14 @@ SERIALIZE_EXPORT_IMPL(ConfigMem::Handler)
+ 
+ namespace ConfigMem {
+ 
+-Handler::Handler() {
++namespace {
++ConfigMemDef& PageFor(ConfigMemDef& own) {
++    u8* const page = Memory::KernelPageInGuestRam(0);
++    return page ? *reinterpret_cast<ConfigMemDef*>(page) : own;
++}
++} // Anonymous namespace
++
++Handler::Handler() : config_mem(PageFor(own_page)) {
+     std::memset(&config_mem, 0, sizeof(config_mem));
+ 
+     // Values extracted from firmware 11.17.0-50E
+diff --git a/src/core/hle/kernel/config_mem.h b/src/core/hle/kernel/config_mem.h
+index aa4a3e64a1643d5a70aa5f5f2dbfee699aa4e43c..e2f702adcd694fe6b40be5afc74eb980592f3d12 100644
+--- a/src/core/hle/kernel/config_mem.h
++++ b/src/core/hle/kernel/config_mem.h
+@@ -67,7 +67,10 @@ public:
+     }
+ 
+ private:
+-    ConfigMemDef config_mem;
++    // GammaOS: the page itself is a page of the guest memory file (Memory::KernelPageInGuestRam),
++    // own_page only without a memory system
++    ConfigMemDef own_page;
++    ConfigMemDef& config_mem;
+ 
+     friend class boost::serialization::access;
+     template <class Archive>
+diff --git a/src/core/hle/kernel/shared_page.cpp b/src/core/hle/kernel/shared_page.cpp
+index c6353be4971002a0fddd0f60044104a3885190a5..820e6d020eaf8cbeaaf90170d867c7d12c97bcb2 100644
+--- a/src/core/hle/kernel/shared_page.cpp
++++ b/src/core/hle/kernel/shared_page.cpp
+@@ -64,7 +64,15 @@ static std::chrono::seconds GetInitTime(u64 override_init_time) {
+     }
+ }
+ 
+-Handler::Handler(Core::Timing& timing, u64 override_init_time) : timing(timing) {
++namespace {
++SharedPageDef& PageFor(SharedPageDef& own) {
++    u8* const page = Memory::KernelPageInGuestRam(1);
++    return page ? *reinterpret_cast<SharedPageDef*>(page) : own;
++}
++} // Anonymous namespace
++
++Handler::Handler(Core::Timing& timing, u64 override_init_time)
++    : timing(timing), shared_page(PageFor(own_page)) {
+     std::memset(&shared_page, 0, sizeof(shared_page));
+ 
+     shared_page.running_hw = 0x1; // product
+diff --git a/src/core/hle/kernel/shared_page.h b/src/core/hle/kernel/shared_page.h
+index 2a762dd850b8f69313d2716c1a27e47534a26bed..3972ab5cafcdff9f36643b0aabc6b31f158c525a 100644
+--- a/src/core/hle/kernel/shared_page.h
++++ b/src/core/hle/kernel/shared_page.h
+@@ -137,7 +137,10 @@ private:
+     Core::TimingEventType* update_time_event;
+     std::chrono::seconds init_time;
+ 
+-    SharedPageDef shared_page;
++    // GammaOS: the page itself is a page of the guest memory file (Memory::KernelPageInGuestRam),
++    // own_page only without a memory system
++    SharedPageDef own_page;
++    SharedPageDef& shared_page;
+ 
+     template <class Archive>
+     void serialize(Archive& ar, const unsigned int);
+diff --git a/src/core/memory.cpp b/src/core/memory.cpp
+index 9e6904db3f01d2cafe442a5661c579f83fa524da..9363a23b793c4157104f55c5f19146e88b36ebcd 100644
+--- a/src/core/memory.cpp
++++ b/src/core/memory.cpp
+@@ -78,6 +78,8 @@ struct GuestRam {
+     std::size_t size = 0;
+ };
+ GuestRam g_guest_ram; // set by the (single) MemorySystem::Impl
++// (the kernel pages at the end of the file, see KernelPageInGuestRam)
++constexpr std::size_t kKernelPages = 2;
+ u32 g_guest_ram_generation = 0; // counts the memory files made (native execution looks at it)
+ 
+ /// Per-page view state: 0 = no access, otherwise (ram page + 1) << 2 | prot.
+@@ -246,6 +248,13 @@ void SyncFastmemPage(FastmemView* view, std::size_t idx, u8* write, u8* read) {
+     view->Sync(idx, write, read);
+ }
+ 
++u8* KernelPageInGuestRam(std::size_t index) {
++    if (!g_guest_ram.base || index >= kKernelPages) {
++        return nullptr;
++    }
++    return g_guest_ram.base + g_guest_ram.size - (kKernelPages - index) * kHostPage;
++}
++
+ int GuestRamFd() {
+     return g_guest_ram.fd;
+ }
+@@ -420,26 +429,26 @@ public:
+         RamBlock() {
+             const int fd = static_cast<int>(syscall(SYS_memfd_create, "azahar-guest-ram", 0));
+             void* p = MAP_FAILED;
+-            if (fd >= 0 && ftruncate(fd, static_cast<off_t>(kTotal)) == 0) {
+-                p = mmap(nullptr, kTotal, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++            if (fd >= 0 && ftruncate(fd, static_cast<off_t>(kFile)) == 0) {
++                p = mmap(nullptr, kFile, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+             }
+             if (p == MAP_FAILED) {
+                 if (fd >= 0) {
+                     close(fd);
+                 }
+-                p = mmap(nullptr, kTotal, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS,
++                p = mmap(nullptr, kFile, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS,
+                          -1, 0);
+                 ASSERT_MSG(p != MAP_FAILED, "guest RAM allocation failed");
+                 LOG_WARNING(HW_Memory, "guest RAM: no memfd, fastmem off");
+-                g_guest_ram = GuestRam{-1, static_cast<u8*>(p), kTotal};
++                g_guest_ram = GuestRam{-1, static_cast<u8*>(p), kFile};
+             } else {
+-                g_guest_ram = GuestRam{fd, static_cast<u8*>(p), kTotal};
++                g_guest_ram = GuestRam{fd, static_cast<u8*>(p), kFile};
+                 g_guest_ram_generation++;
+             }
+             base = static_cast<u8*>(p);
+         }
+         ~RamBlock() {
+-            munmap(base, kTotal);
++            munmap(base, kFile);
+             if (g_guest_ram.base == base) {
+                 if (g_guest_ram.fd >= 0) {
+                     close(g_guest_ram.fd);
+@@ -455,6 +464,7 @@ public:
+         static constexpr std::size_t kN3ds = kVram + Memory::VRAM_SIZE;
+         static constexpr std::size_t kDsp = kN3ds + Memory::N3DS_EXTRA_RAM_SIZE;
+         static constexpr std::size_t kTotal = kDsp + Memory::DSP_RAM_SIZE;
++        static constexpr std::size_t kFile = kTotal + kKernelPages * kHostPage;
+         u8* base = nullptr;
+     };
+     struct RamRegion {
+diff --git a/src/core/memory.h b/src/core/memory.h
+index 78224e600be2db6dd11e281c97c5a64d46607ed5..7f3d013b91500c0801bbc651f716ce9d8fd0ef35 100644
+--- a/src/core/memory.h
++++ b/src/core/memory.h
+@@ -310,6 +310,11 @@ enum class FlushMode {
+ int GuestRamFd();
+ /// Changes whenever the emulated system got a new memory file (a reset, a save state load)
+ u32 GuestRamGeneration();
++/// GammaOS: the pages of that file past the RAM, for the kernel's own memory that guest code
++/// reads all the time: 0 the configuration memory (0x1FF80000), 1 the shared page
++/// (0x1FF81000). Fastmem and native execution map them like RAM; elsewhere a read of either
++/// page left native code. nullptr while there is no memory system.
++u8* KernelPageInGuestRam(std::size_t index);
+ class MemorySystem;
+ /// The view of a page table as runs of pages ({first page, count, state of the first}, see
+ /// FastmemView), and from then on a note of every page that changes.

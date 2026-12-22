@@ -1,0 +1,386 @@
+dArkOS: right-eye skips: no left-out pass on a shown screen, a fresh start at state loads
+
+On top of 049-052 and 054. With "disable right eye render" on (the libretro default),
+3D off and mono LeftEye, two mechanisms leave the right eye out: the command list disabler
+(RightEyeDisabler: after the top screen was drawn and transferred, the next lists that draw only
+top screen sized passes are cut until the frame ends at the screen 0 buffer swap) and the
+rasterizer's skip (RasterizerVulkan Draw / OnDisplayTransferEye: once the pattern "left transfer,
+draws into the same target, transfer to the left framebuffer + the eye offset" was seen, the draws
+after a left transfer are left out). Both guess before the transfer that would show them. When a
+guess fails, the draws left out belonged to a shown image (the next frame's left eye) and their
+target holds only the clear colour: Super Mario 3D Land, whose clear colour is the sky in many
+levels, showed a whole blue top screen for a frame. Ways the guess failed:
+- the disabler's rule ends at the buffer swap, which is applied at a vblank: a game that submits
+  the next frame's left eye before that vblank (more often with the native CPU, which runs ahead)
+  had it cut as a right eye, and its transfer, after the swap had reset the rule, went through;
+- a frame without a right eye (both mechanisms);
+- the rasterizer, once skipping, also left out another screen's pass in the eye target (Super
+  Mario 3D Land draws the bottom screen into its lower rows), though Draw's own comment says such
+  passes are drawn: only the after-left phase drew them;
+- neither was reset at a state load: left in the after-left phase, the loaded game's next left
+  eye was taken for a right eye.
+
+What changes:
+- A transfer of a target whose draws were left out goes nowhere but a right eye framebuffer (one
+  of the config's two, or the last left one + the eye offset): anywhere else, within two frames
+  of the cut, it is dropped and the framebuffer keeps its last image for a frame (the disabler:
+  the last cut list's target, and no more cuts in that frame; the rasterizer: its eye target).
+- The disabler cuts nothing between a right transfer and the next left one (those lists are the
+  next frame's).
+- While the rasterizer skips, a draw into the eye target with a viewport of no eye pass is drawn.
+- A software batch the rasterizer leaves out is cleared, as the learned right target's skip above
+  it does (it stayed in vertex_batch and was drawn with the next software batch).
+- A state load resets both (GPU::ResetForLoad: RasterizerVulkan::ResetForLoad and
+  RightEyeDisabler::ResetForLoad); the disabler waits for the next frame's end before it cuts.
+- The rasterizer's skip acts once the left/right pair was seen in 8 frames in a row
+  (sys_gammaos_azahar_nano_eye_confirm=N); two left images without a right one, a pattern that
+  broke, a draw into another target while skipping, a change of the eye offset or no right
+  framebuffer start the count over.
+- Logged: "right-eye skip: relearning (why; pairs seen)", "right-eye skip: transfer A -> B of
+  left-out draws dropped", "right eye disabler: transfer A -> B of a cut list dropped".
+
+Checked on the console (2026-12-19, malisx2, native CPU): the owner's Super Mario 3D Land state
+(world 3-4, indoors, whose clear colour is the flat blue), 25 state loads each, the panel grabbed
+at 60 fps for 7 s after every load. Without this, 112 blue frames in 18 of the 25 loads, in runs
+of 2 to 11, 0.3 to 2 s after the game went on (the disabler's transfers of a cut list). With it,
+none; the drops above came about twice a load. The owner saw no blue frame either, on malisx2 and
+on libmali. The cost, with the frame limit on: Super Mario 3D Land at 60 fps with the GPU at 45%
+against 40%, Castlevania 15.5 against 15.6 frames a second. GammaOS's azahar-nano showed the same
+flash, there from the rasterizer's skip (learned at the title screen, never reset at a load), and
+none with this change.
+
+diff -ruN a/src/video_core/gpu.cpp b/src/video_core/gpu.cpp
+--- a/src/video_core/gpu.cpp	2026-12-19 12:49:28.350689512 +0300
++++ b/src/video_core/gpu.cpp	2026-12-19 12:49:28.354689512 +0300
+@@ -1350,6 +1350,7 @@
+     // keeps between command lists starts over. The shader and pipeline caches stay.
+     RegisterVBlank();
+     impl->rasterizer->ResetForLoad();
++    right_eye_disabler->ResetForLoad(); // dArkOS (055): its pattern is the old frame's
+     impl->pica.ResetForLoad();
+     if (impl->pica_draw) {
+         impl->pica_draw->ResetForLoad();
+diff -ruN a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp	2026-12-19 12:49:28.350689512 +0300
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp	2026-12-19 12:49:28.354689512 +0300
+@@ -1162,15 +1162,24 @@
+             }
+         }
+         if (eye_phase == EyePhase::Skipping) {
+-            if (rt == eye_rt) {
++            if (rt == eye_rt && eye_viewport) {
++                eye_skipped = true;
++                eye_skipped_frame = frame_index;
+                 GammaStats::Add(GammaStats::CmdListsBlocked);   // counted as skipped work
++                vertex_batch.clear(); // (a software batch left out: not into the next draw)
+                 return true;
+             }
+-            // A draw into another target while skipping: not a plain right-eye
+-            // batch. Stop skipping (the transfer check relearns).
+-            eye_phase = EyePhase::Idle;
+-            eye_learned = false;
+-            LOG_WARNING(Render_Vulkan, "right-eye skip: draw into {:08X} while skipping", rt);
++            if (rt != eye_rt) {
++                // A draw into another target while skipping: not a plain right-eye
++                // batch. Stop skipping (the transfer check relearns).
++                eye_phase = EyePhase::Idle;
++                ResetEyeLearning("a draw into another target while skipping");
++                LOG_WARNING(Render_Vulkan, "right-eye skip: draw into {:08X} while skipping", rt);
++            }
++            // dArkOS: (the eye target with a viewport of no eye pass) another screen's pass, as
++            // above, is drawn while skipping as well: it was left out once the skip had begun,
++            // and the screen it was transferred to (Super Mario 3D Land's bottom screen, drawn into
++            // the lower rows of the eye target) showed the bare clear colour for a frame.
+         }
+     }
+     GammaStats::Add(GammaStats::Draws);
+@@ -1764,6 +1773,10 @@
+ void RasterizerVulkan::ResetForLoad() {
+     VideoCore::AsyncGpuDrain();
+     res_cache.ResetForLoad();
++    // dArkOS: the loaded game goes on from wherever it was saved; what the skips learned before
++    // is about another frame (left in the after-left phase, the loaded game's next left eye was
++    // left out as a right eye: Super Mario 3D Land showed a blue frame at many loads).
++    ResetEyeSkip("state load");
+ }
+ 
+ void RasterizerVulkan::ClearAll(bool flush) {
+@@ -1777,10 +1790,37 @@
+            Settings::values.mono_render_option.GetValue() == Settings::MonoRenderOption::LeftEye;
+ }
+ 
++void RasterizerVulkan::ResetEyeLearning(const char* why) {
++    if (eye_learned || eye_confirmed != 0) {
++        LOG_INFO(Render_Vulkan, "right-eye skip: relearning ({}; {} pairs seen{})", why, eye_confirmed,
++                 eye_learned ? ", was skipping" : "");
++    }
++    eye_learned = false;
++    eye_confirmed = 0;
++}
++
++void RasterizerVulkan::ResetEyeSkip(const char* why) {
++    ResetEyeLearning(why);
++    eye_phase = EyePhase::Idle;
++    eye_rt = 0;
++    eye_left_out = 0;
++    eye_offset = 0;
++    eye_skipped = false;
++    eye_draws_after_left = false;
++    eye_viewports.clear();
++    frame_viewports.clear();
++    stereo_right_rt = 0;
++    stereo_right_size = 0;
++    stereo_right_w = stereo_right_h = 0;
++    last_left_src = 0;
++}
++
+ bool RasterizerVulkan::OnDisplayTransferEye(const Pica::DisplayTransferConfig& config) {
+     if (!RightEyeSkipAllowed()) {
+         eye_phase = EyePhase::Idle;
+         eye_learned = false;
++        eye_confirmed = 0;
++        eye_skipped = false;
+         stereo_right_rt = 0;
+         return true;
+     }
+@@ -1866,15 +1906,37 @@
+     const auto& fb = pica.regs.framebuffer_config[0];
+     const s64 d1 = static_cast<s64>(fb.address_right1) - static_cast<s64>(fb.address_left1);
+     const s64 d2 = static_cast<s64>(fb.address_right2) - static_cast<s64>(fb.address_left2);
+-    if (fb.address_right1 == 0 || d1 == 0 || d1 != d2) {
+-        eye_phase = EyePhase::Idle;
+-        return true;
+-    }
++    const bool offset_ok = fb.address_right1 != 0 && d1 != 0 && d1 == d2;
+     const PAddr out = config.GetPhysicalOutputAddress();
+     const PAddr in = config.GetPhysicalInputAddress();
+     const bool is_top = config.output_width.Value() == 240 && config.output_height.Value() == 400;
+-    const bool pair_of_left = is_top && in == eye_rt &&
++    const bool pair_of_left = offset_ok && is_top && in == eye_rt &&
+                               static_cast<s64>(out) == static_cast<s64>(eye_left_out) + d1;
++    // dArkOS: draws into this target were left out as a right eye's. The image is only fit for
++    // the right eye's framebuffer, which is never shown; anywhere else the prediction was wrong
++    // (the draws were the next frame's left eye, the frame having no right eye) and the image
++    // holds the clear colour where they were: Super Mario 3D Land's sky, a whole blue frame. The
++    // transfer is dropped: the framebuffer keeps its last image for a frame.
++    if (eye_skipped && is_top && in == eye_rt) {
++        eye_skipped = false;
++        if (!pair_of_left && frame_index - eye_skipped_frame <= 2) {
++            eye_phase = EyePhase::Idle;
++            ResetEyeLearning("left-out draws went to a shown screen");
++            LOG_WARNING(Render_Vulkan,
++                        "right-eye skip: transfer {:08X} -> {:08X} of left-out draws dropped", in, out);
++            GammaStats::Add(GammaStats::TransfersBlocked);
++            return false;
++        }
++    }
++    if (!offset_ok) {
++        eye_phase = EyePhase::Idle;
++        ResetEyeLearning("no right eye framebuffer");
++        return true;
++    }
++    if (d1 != eye_offset) {
++        ResetEyeLearning("the eye offset changed");
++        eye_offset = d1;
++    }
+     if (eye_phase == EyePhase::Skipping && !is_top) {
+         return true;   // the other screen's image (drawn, see Draw) inside a right eye: keep skipping
+     }
+@@ -1884,22 +1946,37 @@
+             GammaStats::Add(GammaStats::TransfersBlocked);
+             return false;   // the right-eye image is never shown
+         }
+-        // The skipped draws were not the right eye after all: stop predicting.
+-        eye_learned = false;
++        // The skipped draws were not the right eye after all: stop predicting (their target's
++        // next transfer to a shown screen is dropped, see above).
++        ResetEyeLearning("pattern broke");
+         LOG_WARNING(Render_Vulkan, "right-eye skip: pattern broke (transfer to {:08X}), relearning",
+                     out);
+         return true;
+     }
+     if (eye_phase == EyePhase::AfterLeft && pair_of_left) {
+-        if (eye_draws_after_left && !eye_learned) {
++        // dArkOS: the skip acts once the pair was seen in so many frames in a row
++        // (sys_gammaos_azahar_nano_eye_confirm, default 8): a game that leaves out its right
++        // eye now and then (Super Mario 3D Land in places) breaks the row before a guess.
++        static const u32 confirm = [] {
++            char v[PROP_VALUE_MAX] = {};
++            GammaGameProp::Get("eye_confirm", v);
++            const long n = std::atol(v);
++            return static_cast<u32>(n > 0 ? n : 8);
++        }();
++        if (eye_draws_after_left && !eye_learned && ++eye_confirmed >= confirm) {
+             eye_learned = true;
+-            LOG_INFO(Render_Vulkan, "right-eye skip: pattern learned (rt {:08X}, eye offset {:X})",
+-                     eye_rt, d1);
++            LOG_INFO(Render_Vulkan,
++                     "right-eye skip: pattern learned (rt {:08X}, eye offset {:X}, {} frames in a row)",
++                     eye_rt, d1, eye_confirmed);
+         }
+         eye_phase = EyePhase::Idle;
+         return true;
+     }
+     if (is_top) {
++        if (eye_phase == EyePhase::AfterLeft) {
++            // (a top image again with no right eye after the left one: the row is broken)
++            ResetEyeLearning("a frame without a right eye");
++        }
+         eye_phase = EyePhase::AfterLeft;
+         eye_rt = in;
+         eye_left_out = out;
+diff -ruN a/src/video_core/renderer_vulkan/vk_rasterizer.h b/src/video_core/renderer_vulkan/vk_rasterizer.h
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.h	2026-12-19 12:49:28.350689512 +0300
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.h	2026-12-19 12:49:28.354689512 +0300
+@@ -200,6 +200,15 @@
+     u32 stereo_right_size = 0;      // dArkOS: its bytes, for the texture copies out of it
+     u32 stereo_right_w = 0, stereo_right_h = 0; // size of the right eye target        // GammaOS: last surface transferred to a left framebuffer
+     bool eye_draws_after_left = false;
++    // dArkOS: draws into eye_rt were left out since its last transfer (its image is only fit for
++    // the right eye's framebuffer); left/right pairs seen in a row before the skip acts; the eye
++    // offset they were seen with.
++    bool eye_skipped = false;
++    u32 eye_skipped_frame = 0;
++    u32 eye_confirmed = 0;
++    s64 eye_offset = 0;
++    void ResetEyeLearning(const char* why);
++    void ResetEyeSkip(const char* why);
+     bool RightEyeSkipAllowed() const;
+     /// GammaOS: memory a display transfer to the bottom screen read lately. Games often redraw
+     /// the bottom screen only when it changes, so a draw left out there stays missing.
+diff -ruN a/src/video_core/right_eye_disabler.cpp b/src/video_core/right_eye_disabler.cpp
+--- a/src/video_core/right_eye_disabler.cpp	2026-12-19 12:49:28.350689512 +0300
++++ b/src/video_core/right_eye_disabler.cpp	2026-12-19 12:49:28.354689512 +0300
+@@ -3,6 +3,7 @@
+ // Refer to the LICENSE.txt file included.
+ 
+ #include <sys/system_properties.h>
++#include "common/logging/log.h"
+ #include "common/settings.h"
+ #include "right_eye_disabler.h"
+ #include "video_core/gpu.h"
+@@ -79,8 +80,15 @@
+         }
+         top_screen_drawn = true;
+         // GammaOS: only block a list that renders nothing but top screen sized passes.
+-        if (top_screen_transfered &&
++        // dArkOS: not after the right eye was transferred: until the next left transfer, the
++        // lists are the next frame's (the game ran ahead of the frame's end, at which the rule
++        // is reset; more often with the native CPU). Cut, the next frame's left eye was lost and
++        // its target, transferred after the frame's end, showed the clear colour (Super Mario
++        // 3D Land: a whole blue frame).
++        if (top_screen_transfered && !right_done &&
+             gpu.impl->pica.CmdListOnlyUsesViewportHeight(addr, size, top_screen_size)) {
++            cut_buf = guess.paddr;
++            cut_frame = frame_no;
+             cmd_trigger_blocked = true;
+             GS::Add(GS::CmdListsBlocked);
+             return false;
+@@ -96,6 +104,19 @@
+            (dst == fb.address_right1 || dst == fb.address_right2);
+ }
+ 
++bool RightEyeDisabler::RightLike(PAddr dst) const {
++    if (RightFramebuffer(dst)) {
++        return true;
++    }
++    // (Super Mario 3D Land transfers into a third framebuffer pair besides the config's two; its
++    // right one sits at the same offset from its left one.)
++    const auto& fb = gpu.impl->pica.regs.framebuffer_config[0];
++    const s64 d1 = static_cast<s64>(fb.address_right1) - static_cast<s64>(fb.address_left1);
++    const s64 d2 = static_cast<s64>(fb.address_right2) - static_cast<s64>(fb.address_left2);
++    return fb.address_right1 != 0 && d1 != 0 && d1 == d2 && last_left_dst != 0 &&
++           static_cast<s64>(dst) == static_cast<s64>(last_left_dst) + d1;
++}
++
+ bool RightEyeDisabler::TitleHasRightEye() const {
+     const auto& fb = gpu.impl->pica.regs.framebuffer_config[0];
+     return fb.address_right1 != 0 && fb.address_right1 != fb.address_left1;
+@@ -120,6 +141,35 @@
+             right_seen_frame = frame_no;
+         }
+     }
++    if (size >= 400) {
++        const bool right = RightLike(dst_address);
++        // dArkOS: the target of a list cut as a right eye, transferred anywhere but a right
++        // framebuffer: the list was a shown image's (the next frame's left eye, in a frame without
++        // a right eye), and the target holds the clear colour where its draws were (Super Mario
++        // 3D Land: a whole blue frame). Dropped: the framebuffer keeps its last image for a frame,
++        // and no more lists are cut in this frame.
++        if (cut_buf != 0 && src_address == cut_buf) {
++            const bool fresh = frame_no - cut_frame <= 2;
++            cut_buf = 0;
++            if (fresh && !right) {
++                LOG_WARNING(HW_GPU,
++                            "right eye disabler: transfer {:08X} -> {:08X} of a cut list dropped",
++                            src_address, dst_address);
++                right_done = false;
++                top_screen_blocked = true;
++                if (cmd_queue_trigger_happened)
++                    display_tranfer_happened = true;
++                GS::Add(GS::TransfersBlocked);
++                return false;
++            }
++        }
++        if (right) {
++            right_done = true;
++        } else {
++            right_done = false;
++            last_left_dst = dst_address;
++        }
++    }
+     // A transfer into the right framebuffer is never shown: cut it whatever the target pattern.
+     // The lists behind it are only cut when the target is unambiguous (see the trigger rule).
+     if (size >= 400 && RightFramebuffer(dst_address)) {
+@@ -155,6 +205,26 @@
+         display_tranfer_happened = true;
+     return true;
+ }
++void RightEyeDisabler::ResetForLoad() {
++    enable_for_frame = false; // (until the next frame's end reads the setting again)
++    top_screen_drawn = false;
++    top_screen_transfered = false;
++    top_screen_blocked = false;
++    cmd_trigger_blocked = false;
++    top_screen_buf = 0;
++    left_rt = 0;
++    right_rt = 0;
++    right_seen_frame = 0;
++    right_as_left_frame = 0;
++    cmd_queue_trigger_happened = false;
++    display_tranfer_happened = false;
++    report_end_frame_pending = false;
++    cut_buf = 0;
++    cut_frame = 0;
++    right_done = false;
++    last_left_dst = 0;
++}
++
+ void RightEyeDisabler::ReportEndFrame() {
+     if (!enabled)
+         return;
+diff -ruN a/src/video_core/right_eye_disabler.h b/src/video_core/right_eye_disabler.h
+--- a/src/video_core/right_eye_disabler.h	2026-12-19 12:49:28.350689512 +0300
++++ b/src/video_core/right_eye_disabler.h	2026-12-19 12:49:28.354689512 +0300
+@@ -61,6 +61,21 @@
+     bool display_tranfer_happened = false;
+     bool report_end_frame_pending = false;
+ 
++    // dArkOS (055): the target of the last list the timing rule cut and the frame it was cut in
++    // (until the target is transferred); the right eye was transferred since the last left one;
++    // where the last left one went (a third framebuffer pair besides the config's two).
++    PAddr cut_buf = 0;
++    u32 cut_frame = 0;
++    bool right_done = false;
++    PAddr last_left_dst = 0;
++    bool RightLike(PAddr dst) const;
++
++public:
++    /// dArkOS: forgets what it learned (a state load: the loaded game goes on from another frame).
++    void ResetForLoad();
++
++private:
++
+     GPU& gpu;
+ };
+ } // namespace VideoCore

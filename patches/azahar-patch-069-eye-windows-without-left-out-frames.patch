@@ -1,0 +1,98 @@
+dArkOS: frames the frame skip left out do not count in the right eye skip's frame windows
+
+Goes on top of 068 (kept apart from it so it can follow 055 if that changes).
+
+A frame the frame skip (068) leaves out has none of its draws or transfers onto the screens
+reach the right eye logic, so in the frame counts it looks like a frame that did nothing:
+- RightEyeDisabler::frame_no counted it like a drawn frame, and, as it ended without a
+  transfer, often once more at the next frame's first list. right_seen_frame (4 frames: the
+  distinct right target, Castlevania), right_as_left_frame (8) and 055's cut_frame (2) ran out
+  after half as many drawn frames or fewer.
+- The rasterizer's eye_skipped_frame (055: a target whose draws were left out as a right eye's,
+  transferred within 2 frames to a shown screen) was counted in refreshes, which a left-out
+  frame advances.
+Now frame_no does not advance at the end of a left-out frame (VideoCore::FrameSkip::
+ended_left_out, set at the top screen swap that ends it), and eye_skipped_frame is counted in
+eye_frame, which advances at each refresh except those after a left-out frame. frame_index
+itself (the 600-frame screen source windows, the budget hold) is unchanged.
+With the GPU worker split (gpu_split=1, off by default) the swap's end of frame and the turn run
+on different threads and the counts can be one frame off.
+
+Checked on the console (2026-12-20; RG52 Mini, malisx2, NCE, with 068, 070 and 071): Super
+Mario 3D Land with every other frame left out by force (sys_gammaos_azahar_nano_frameskip_force=1),
+the owner's state loaded 25 times and every frame of the 7 s after each load captured (055's
+test): 1729 of 6886 frames left out, no blue frame, no single-frame flash; the same in Auto,
+where nothing is left out in that game. Castlevania: Mirror of Fate, Super Mario 3D Land and
+Sonic Generations with every other frame left out by force: the picture is whole in
+screenshots at six moments of each.
+
+diff -ruN a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp	2026-12-20 16:29:10.471800478 +0300
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp	2026-12-20 16:29:10.871800493 +0300
+@@ -253,6 +253,9 @@
+ void RasterizerVulkan::TickFrame() {
+     fallback_vertices_this_frame = 0;
+     ++frame_index;
++    if (!VideoCore::FrameSkip::ended_left_out.load(std::memory_order_relaxed)) {
++        ++eye_frame; // dArkOS (069)
++    }
+     if (budget_held_since.size() > 4096) {
+         budget_held_since.clear();
+     }
+@@ -1168,7 +1171,7 @@
+         if (eye_phase == EyePhase::Skipping) {
+             if (rt == eye_rt && eye_viewport) {
+                 eye_skipped = true;
+-                eye_skipped_frame = frame_index;
++                eye_skipped_frame = eye_frame;
+                 GammaStats::Add(GammaStats::CmdListsBlocked);   // counted as skipped work
+                 vertex_batch.clear(); // (a software batch left out: not into the next draw)
+                 return true;
+@@ -1923,7 +1926,7 @@
+     // transfer is dropped: the framebuffer keeps its last image for a frame.
+     if (eye_skipped && is_top && in == eye_rt) {
+         eye_skipped = false;
+-        if (!pair_of_left && frame_index - eye_skipped_frame <= 2) {
++        if (!pair_of_left && eye_frame - eye_skipped_frame <= 2) {
+             eye_phase = EyePhase::Idle;
+             ResetEyeLearning("left-out draws went to a shown screen");
+             LOG_WARNING(Render_Vulkan,
+diff -ruN a/src/video_core/renderer_vulkan/vk_rasterizer.h b/src/video_core/renderer_vulkan/vk_rasterizer.h
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.h	2026-12-20 11:24:38.341135600 +0300
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.h	2026-12-20 16:29:10.867800493 +0300
+@@ -205,6 +205,9 @@
+     // offset they were seen with.
+     bool eye_skipped = false;
+     u32 eye_skipped_frame = 0;
++    // dArkOS (069): the frames eye_skipped_frame is counted in: refreshes, less those showing a
++    // frame the frame skip left out (its draws and transfers never reach the eye skip).
++    u32 eye_frame = 1;
+     u32 eye_confirmed = 0;
+     s64 eye_offset = 0;
+     void ResetEyeLearning(const char* why);
+diff -ruN a/src/video_core/right_eye_disabler.cpp b/src/video_core/right_eye_disabler.cpp
+--- a/src/video_core/right_eye_disabler.cpp	2026-12-20 11:24:38.341135600 +0300
++++ b/src/video_core/right_eye_disabler.cpp	2026-12-20 16:29:10.867800493 +0300
+@@ -8,6 +8,7 @@
+ #include "right_eye_disabler.h"
+ #include "video_core/gpu.h"
+ #include "video_core/gpu_impl.h"
++#include "video_core/host_gpu_lag.h"
+ #include "video_core/renderer_vulkan/vk_gammaos_stats.h"
+ 
+ namespace VideoCore {
+@@ -228,7 +229,13 @@
+ void RightEyeDisabler::ReportEndFrame() {
+     if (!enabled)
+         return;
+-    frame_no++;
++    // dArkOS (069): a frame the frame skip left out does not count (VideoCore::FrameSkip): its
++    // transfers onto the screens never reach this rule, so it was counted like a drawn one and,
++    // ending without a transfer, often once more at the next frame's first list. The windows
++    // that keep a learned pattern (right_seen_frame 4, right_as_left_frame 8, cut_frame 2) then
++    // ran out after half as many drawn frames or fewer.
++    if (!VideoCore::FrameSkip::ended_left_out.load(std::memory_order_relaxed))
++        frame_no++;
+     enable_for_frame = Settings::values.disable_right_eye_render.GetValue();
+ 
+     if (display_tranfer_happened) {

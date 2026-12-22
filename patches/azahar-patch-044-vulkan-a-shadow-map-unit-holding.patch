@@ -1,0 +1,81 @@
+dArkOS: Vulkan: a shadow map unit holding a texture of another format gets the empty map, not an assert (Captain Toad)
+
+From GammaOS 1.5.1's azahar-nano 1.0.9 (the GammaOS 1.5.1 source archive), ported onto
+1.13's tree (Azahar 2127.0.1 with azahar-patch-000..035).
+
+Ported to Azahar 2127.1.1 for dArkOS 1.14 (2026-12-17): the same change, only its @@ line numbers moved: vk_texture_runtime.h gained 6 lines above it (upstream's GetResourceRecycleTick, 4a075e420).
+
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 1f834d94..8454456d 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -1556,6 +1556,19 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer) {
+                 memo_ok = false;
+                 Surface& surface = res_cache.GetStorageTextureSurface(texture);
+                 Sampler& sampler = res_cache.GetSampler(texture.config);
++                // GammaOS: a game may leave a texture of another format in the unit it reads
++                // its shadow map from (Captain Toad: Treasure Tracker, a 16 bit one). No
++                // shadow map can be read out of that, and asking for the view stopped the
++                // emulator: the unit gets the empty map instead.
++                if (!surface.CanBeStorage()) [[unlikely]] {
++                    Surface& null_surface = res_cache.GetSurface(VideoCore::NULL_SURFACE_ID);
++                    update_queue.AddImageSampler(texture_set, texture_index, 0,
++                                                 instance.IsNullDescriptorSupported()
++                                                     ? vk::ImageView{}
++                                                     : null_surface.StorageView(),
++                                                 sampler.Handle());
++                    continue;
++                }
+                 surface.flags |= VideoCore::SurfaceFlagBits::ShadowSource;
+                 update_queue.AddImageSampler(texture_set, texture_index, 0, surface.StorageView(),
+                                              sampler.Handle());
+@@ -1639,7 +1652,15 @@ void RasterizerVulkan::SyncUtilityTextures(const Framebuffer* framebuffer) {
+         const u32 shadow_texture_unit = regs.lighting.config0.shadow_selector.Value();
+         const auto shadow_texture = regs.texturing.GetTextures()[shadow_texture_unit];
+         Surface& shadow_surface = res_cache.GetStorageTextureSurface(shadow_texture);
+-        update_queue.AddStorageImage(utility_set, 0, shadow_surface.StorageView());
++        // GammaOS: see the Shadow2D texture unit above, the same texture read by the lighting
++        if (shadow_surface.CanBeStorage()) [[likely]] {
++            update_queue.AddStorageImage(utility_set, 0, shadow_surface.StorageView());
++        } else if (instance.IsNullDescriptorSupported()) {
++            update_queue.AddStorageImage(utility_set, 0, vk::ImageView{});
++        } else {
++            Surface& null_surface = res_cache.GetSurface(VideoCore::NULL_SURFACE_ID);
++            update_queue.AddStorageImage(utility_set, 0, null_surface.StorageView());
++        }
+     } else {
+         if (instance.IsNullDescriptorSupported()) {
+             update_queue.AddStorageImage(utility_set, 0, vk::ImageView{});
+@@ -1668,6 +1689,16 @@ void RasterizerVulkan::BindShadowCube(const Pica::TexturingRegs::FullTextureConf
+         const VideoCore::SurfaceId surface_id = res_cache.GetTextureSurface(info);
+         res_cache.EnsureStorage(surface_id);
+         Surface& surface = res_cache.GetSurface(surface_id);
++        // GammaOS: a face of another format holds no shadow map (see the Shadow2D unit)
++        if (!surface.CanBeStorage()) [[unlikely]] {
++            Surface& null_surface = res_cache.GetSurface(VideoCore::NULL_SURFACE_ID);
++            update_queue.AddImageSampler(texture_set, 0, binding,
++                                         instance.IsNullDescriptorSupported()
++                                             ? vk::ImageView{}
++                                             : null_surface.StorageView(),
++                                         sampler.Handle());
++            continue;
++        }
+         surface.flags |= VideoCore::SurfaceFlagBits::ShadowSource;
+         update_queue.AddImageSampler(texture_set, 0, binding, surface.StorageView(),
+                                      sampler.Handle());
+diff --git a/src/video_core/renderer_vulkan/vk_texture_runtime.h b/src/video_core/renderer_vulkan/vk_texture_runtime.h
+index 2f7ad0e2..07f755cb 100644
+--- a/src/video_core/renderer_vulkan/vk_texture_runtime.h
++++ b/src/video_core/renderer_vulkan/vk_texture_runtime.h
+@@ -289,6 +289,11 @@ public:
+         return ImageView(ViewType::Stencil);
+     }
+ 
++    /// GammaOS: whether the format has the R32 storage view a shadow map is read through
++    bool CanBeStorage() const noexcept {
++        return traits.storage_support;
++    }
++
+     /// Returns the R32 image view used for atomic load/store.
+     vk::ImageView StorageView() noexcept {
+         is_storage = true;

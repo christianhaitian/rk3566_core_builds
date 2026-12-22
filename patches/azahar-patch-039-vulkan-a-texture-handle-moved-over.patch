@@ -1,0 +1,21 @@
+dArkOS: Vulkan: a texture handle moved over another frees the other's image first (retired images leaked)
+
+From GammaOS 1.5.1's azahar-nano 1.0.9 (the GammaOS 1.5.1 source archive), ported onto
+1.13's tree (Azahar 2127.0.1 with azahar-patch-000..035).
+
+diff --git a/src/video_core/renderer_vulkan/vk_texture_runtime.h b/src/video_core/renderer_vulkan/vk_texture_runtime.h
+index 68bd862c..2f7ad0e2 100644
+--- a/src/video_core/renderer_vulkan/vk_texture_runtime.h
++++ b/src/video_core/renderer_vulkan/vk_texture_runtime.h
+@@ -69,6 +69,11 @@ struct Handle {
+         if (this == &other)
+             return *this;
+ 
++        // GammaOS: free what this handle holds first. TextureRuntime drains its retired images
++        // with std::erase_if, which moves the entries it keeps over the ones it drops: without
++        // this, each dropped image with a newer one behind it was never destroyed (a leak at
++        // every per-frame collection while a rescale was still in flight).
++        Destroy();
+         allocation = std::exchange(other.allocation, VK_NULL_HANDLE);
+         image = std::exchange(other.image, VK_NULL_HANDLE);
+         image_views = std::exchange(other.image_views, {});

@@ -1,0 +1,1676 @@
+dArkOS: automatic frame skip (GammaOS's, with the simple rule by the host's lag)
+
+From GammaOS azahar-nano 0eed216c (video_core/host_gpu_lag.h, gpu.cpp DecideFrameSkip /
+SetBufferSwapNow / ExecuteTransfer / ExecuteFill, pica_core.cpp DrawArrays, vk_scheduler.cpp
+HostGpuLagNs), ported to the libretro core. Goes on top of 067.
+
+While the game runs slower than full speed because the host is behind, the host leaves out the
+GPU work of every other frame: from the game's top screen swap to the next, no draw into a
+picture a screen shows, no fill clearing one, no transfer onto a screen; every register write,
+interrupt and delay is done, so game time and sound keep going. A screen shown from memory a
+left-out transfer did not update holds the present: the frame is not handed to RetroArch (a
+whole frame shown again). While the emulation is behind real time retro_run goes on to the next
+frame, so two emulated frames fit in one slow retro_run; when it keeps up, retro_run ends there
+and RetroArch shows its last picture again, so the game never runs faster than full speed for
+its left-out frames. Never two frames in a row.
+
+What is left out (GammaOS's, unchanged):
+- Only buffers display transfers read in the last 120 refreshes (the screens' pictures), and
+  only transfers into the screens' framebuffers named by the game's swaps. Never a buffer draws
+  sampled as a texture in the last 600 refreshes, nor a transfer into one (unless its source is
+  out of date).
+- A transfer reading what a left-out stretch should have written, within two frames, is left
+  out too (the game's chain of work can run on past the swap where the decision changes).
+- The decision is measured at the frame's first transfer out of a top screen sized buffer and
+  applied at the next top screen swap (on the draw stage with gpu_split=1).
+
+The rule (GammaOS's frameskip_rule=lag; their default cost model needs their own frame pacer,
+not ported): on at once when the game runs under 98 % (emulated refreshes against the host
+clock over half a second) with the host over 16.7 ms behind; off after a second with the host
+under 8 ms behind; while on, a frame is left out when the host is 8 ms or more behind, the
+emulation itself is 8 ms or more behind real time and runs under 90 % (both added here) and
+the frame before was drawn. So a game far under full speed loses every other frame, and a game
+at full speed or near it none. The rule as ported left frames out whenever the GPU lagged:
+Castlevania: Mirror of Fate at 60 frames a second with Mali at 90 % lost four or five pictures
+a second for nothing. And near full speed a left-out frame buys little here: RetroArch runs the
+core once a display refresh, a left-out frame and the next one take two refreshes unless both
+fit in one, so at speed s a frame left out buys 2 x (1/s - 1) refreshes, a whole one at 67 %,
+a fifth at 90 %, a twelfth at 96 %. The host's "behind" is the larger of:
+- the host GPU's lag: how long the oldest Vulkan submission not finished yet has been pending
+  (submit times kept by tick in the scheduler; the libretro master semaphore's wait thread keeps
+  the finished tick current), and
+- twice the emulation thread's wait for the host each refresh (averaged): for the GPU worker at
+  the vertical blank and for the Vulkan worker at the frame's tick. The wait in the present is
+  logged but not counted: in a libretro core it is RetroArch's vertical sync as much as the GPU
+  (11.5 ms a refresh in a game at full speed, which read as the host 23 ms behind).
+Unlike GammaOS, a game under half speed is not left alone: with the host's lag measured this way
+a load or a menu has the host idle, and on the RG52 Mini a scene can sit far under half speed
+with the GPU the limit (Luigi's Mansion 2's title screen: Mali at 95 %, a fifth of full speed,
+the emulation waiting 60 ms a refresh for the GPU worker).
+A second caught up that was not enough (on again within 6 s) becomes 10 s, then 20 and 40, and
+goes back to one after 30 s off, so a scene just under full speed does not switch every second.
+
+Changes from GammaOS:
+- A draw done into a buffer within two frames of a left-out frame overrules the note that the
+  left-out frame skipped its drawing (GammaOS: only a fill or a transfer does). Otherwise in a
+  game that clears its buffer by a draw or not at all, the drawn frame's own transfer, right
+  after a skipped one, read as reading left-out memory and was left out as well.
+  sys_gammaos_azahar_nano_frameskip_draw_overrules=0 goes back to GammaOS's.
+- The emulation's lead or lag against real time is kept at each emulated refresh (never more
+  than two refreshes either way). A held present goes on inside retro_run only while the
+  emulation is 8 ms or more behind; otherwise retro_run ends with a duplicate frame
+  (video_cb(NULL): EmuWindow_LibRetro::SubmitDuplicateFrame). Without this a game at full speed
+  with the frame skip on ran at 150 % (Luigi's Mansion 2's opening screens).
+- No picture handed to RetroArch over five frames while frames are left out: four frames are
+  drawn in a row; a second time within 3 s, the frame skip rests for 10 s. (With every other
+  frame left out every other present is held anyway, and a picture that reaches the screen one
+  refresh late makes three in a row.) A held present is held for at most 6 refreshes in a row,
+  then the screen is shown as it is.
+- A frame left out for 8 refreshes with no top screen swap to end it is ended at the vertical
+  blank: a game that stops swapping the top screen would have everything it drew left out from
+  then on.
+- A state load or a new game resets everything (FrameSkip::Reset).
+- Not in RetroArch fast forward, slow motion, frame stepping or rewind
+  (RETRO_ENVIRONMENT_GET_THROTTLE_STATE, asked every 16th retro_run), so uncapped measurements
+  with fast forward stay comparable; only with the Vulkan renderer (the only one that holds a
+  present).
+- Left out: GammaOS's test record and trace, their late-replay, depth-first, cover and veil
+  paths (not in this tree), the cadence and ratio rules, the fixed patterns.
+
+Core option citra_frame_skip: Auto (default) / Off, read at each frame.
+Test switches (environment): sys_gammaos_azahar_nano_frameskip=0/1 (over the option),
+_frameskip_force=1 (every other frame from the start), _frameskip_deep=1 or 2..60 (a second
+frame in a row while the host is 33.4 ms or n ms behind and the game under 95 %),
+_frameskip_sampled=0, _frameskip_screen_only=0, _frameskip_keep_new=1 (GammaOS's).
+
+Log (HW_GPU, "frame skip:"): on/off with the speed, the GPU's lag and the waits; "allowed"
+or "not allowed" with the reason; every 2 s while allowed: frames left out of frames turned,
+the mode, speed, GPU lag, the waits, the decisions by reason (left out: lag, deep, forced;
+drawn: after a skip, lag under 8 ms, mode off, in a row after held screens, resting), presents
+held and shown out of date, transfers left out for reading left-out memory, kept for textures,
+draws into new buffers, held presents that ended retro_run and the lag against real time.
+
+Interactions:
+- 054 holds: a left-out fill or transfer still runs as its job on the worker; its holds end when
+  the job does.
+- 055 and the right eye skip: a left-out frame's draws and transfers never reach the eye logic or
+  the right eye disabler. Patch 069 keeps left-out frames out of their frame windows.
+- Dead work (Pica::DeadWork) sees only what is not left out, as in GammaOS.
+
+Checked on the console (2026-12-20; RG52 Mini, malisx2, NCE, 60 fps limit, the SoC at 43-62 C
+before each run and the CPU at its full 2016 MHz; test builds without the image's profile:
+055-067, this patch, 069, 070, 071, with the stats patch and without it; the game's speed is
+read from this patch's own log lines, the emulated refresh reached against the clock):
+- Luigi's Mansion 2's title screen (Mali at 90 %): 22.0 emulated refreshes a second, 37 % of
+  full speed, every other frame left out, 10.9 pictures a second. With the core option Off:
+  12.5 refreshes and pictures a second, 21 % ("not allowed at frame 13 (the core option is
+  Off)"). One "on" at the start, no rest, no "no picture".
+- Castlevania: Mirror of Fate from the owner's state, on and off in turns: 59.5 and 58.8
+  retro_run calls a second with the frame skip, 59.7 and 59.5 without. In the last 20 s of
+  each run no frame is left out in one and 11 in the other (half a second under 90 %); with
+  the limit at 96 % it was 20-27 frames and 58.3 calls a second. In the
+  eight heavy seconds after the state load: 23-35 pictures a second with the game at
+  68-83 %, against 35-41 at 59-69 % without.
+- The emulation thread's CPU time a frame in Castlevania is the same with the frame skip
+  allowed and not (11.5-11.9 ms and 11.5-12.1 ms over four runs).
+- Super Mario 3D Land 60.0 and Sonic Generations 59.9 retro_run calls a second: the frame skip
+  never comes on. The Luigi's Mansion remake 59.8 and Sonic Lost World 60.0: never decided,
+  see the limits.
+- RetroArch's fast forward switched on in Castlevania: "not allowed at frame 2712 (RetroArch
+  fast forward, slow motion, frame stepping or rewind)".
+- Every other frame left out by force, the picture and the blue frames after a state load:
+  069's header. A save and a load in play in the remake and in Castlevania: the game goes on.
+- The build without the stats patch: Castlevania 59.4, Luigi's Mansion 2's title 10.8
+  retro_run calls a second.
+The five games, the forced runs, the blue frame test and the saves were run before the speed
+limit joined the rule; the code that leaves a frame out is the same.
+Not checked: HDMI; the OpenGL renderer (the frame skip is not allowed there).
+
+Limits:
+- A game that hands both eyes to the screen in one transfer never reaches the decision, which
+  is made at a transfer out of a buffer of the top screen's size: the Luigi's Mansion remake
+  (512x400 onto 480x400) and Sonic Lost World (480x400 onto 480x400). The same in GammaOS.
+- Where the CPU is the limit as well, a left-out frame buys less than a refresh: Castlevania's
+  heavy seconds above.
+- retro_run calls a second are not the game's speed while presents are held.
+
+diff -ruN a/src/citra_libretro/citra_libretro.cpp b/src/citra_libretro/citra_libretro.cpp
+--- a/src/citra_libretro/citra_libretro.cpp	2026-12-20 11:24:38.353135599 +0300
++++ b/src/citra_libretro/citra_libretro.cpp	2026-12-20 16:29:10.479800478 +0300
+@@ -22,6 +22,7 @@
+ #include "audio_core/libretro_input.h"
+ #include "audio_core/libretro_sink.h"
+ #include "video_core/gpu.h"
++#include "video_core/host_gpu_lag.h"
+ #ifdef ENABLE_OPENGL
+ #include "video_core/renderer_opengl/renderer_opengl.h"
+ #endif
+@@ -420,8 +421,29 @@
+         Core::System::GetInstance().RegisterCoreLoopThreadId();
+     }
+ 
++    // dArkOS (068): the frame skip runs only while RetroArch paces the core normally: not in
++    // fast forward (uncapped measurements stay comparable), slow motion, frame stepping or rewind.
++    // Asked every 16th frame.
++    {
++        static u32 throttle_polls = 0;
++        if ((throttle_polls++ & 15) == 0) {
++            retro_throttle_state throttle{};
++            const bool known = LibRetro::GetThrottleState(&throttle);
++            VideoCore::FrameSkip::frontend_normal.store(
++                !known || throttle.mode == RETRO_THROTTLE_NONE ||
++                    throttle.mode == RETRO_THROTTLE_VSYNC ||
++                    throttle.mode == RETRO_THROTTLE_UNBLOCKED,
++                std::memory_order_relaxed);
++        }
++    }
++
+     while (!emu_instance->emu_window->HasSubmittedFrame()) {
+         auto result = Core::System::GetInstance().RunLoop();
++        // dArkOS (068): a present held for a left-out frame with the emulation not behind real
++        // time ends retro_run: RetroArch shows its last picture again.
++        if (VideoCore::FrameSkip::dupe_wanted.exchange(false, std::memory_order_relaxed)) {
++            emu_instance->emu_window->SubmitDuplicateFrame();
++        }
+ 
+         if (result != Core::System::ResultStatus::Success) {
+             std::string errorContent = Core::System::GetInstance().GetStatusDetails();
+diff -ruN a/src/citra_libretro/core_settings.cpp b/src/citra_libretro/core_settings.cpp
+--- a/src/citra_libretro/core_settings.cpp	2026-12-20 11:10:02.064923385 +0300
++++ b/src/citra_libretro/core_settings.cpp	2026-12-20 16:29:10.483800478 +0300
+@@ -13,6 +13,7 @@
+ #include "common/file_util.h"
+ #include "common/settings.h"
+ #include "core/hle/service/cfg/cfg.h"
++#include "video_core/host_gpu_lag.h"
+ 
+ namespace BaseKeys = Settings::HKeys;
+ 
+@@ -69,6 +70,8 @@
+     citra_setting(BaseKeys::async_shader_compilation);
+ static constexpr const char* disable_right_eye_render =
+     citra_setting(BaseKeys::disable_right_eye_render);
++// dArkOS (068): GammaOS's automatic frame skip (VideoCore::FrameSkip)
++static constexpr const char* frame_skip = "citra_frame_skip";
+ // dArkOS: GammaOS's switches persist.gammaos.azahar_nano.stereo_skip and async_gpu_flush_lag
+ static constexpr const char* stereo_skip = "citra_stereo_skip";
+ static constexpr const char* gpu_flush_lag = "citra_gpu_flush_lag";
+@@ -481,6 +484,23 @@
+         "auto"
+     },
+     {
++        config::graphics::frame_skip,
++        "Frame Skip",
++        "Frame Skip",
++        "Auto: while a game runs well under full speed because the GPU is behind, the drawing "
++        "of every other frame is left out. The game itself still runs every frame, so it gets "
++        "closer to full speed; the picture changes less often. Off: every frame is drawn. "
++        "Not used in fast forward.",
++        nullptr,
++        config::category::graphics,
++        {
++            { "auto", "Auto" },
++            { config::disabled, "Off" },
++            { nullptr, nullptr }
++        },
++        "auto"
++    },
++    {
+         config::graphics::use_disk_shader_cache,
+         "Hardware Shader Cache",
+         "Shader Cache",
+@@ -1184,6 +1204,11 @@
+ 
+     ParseStereoSwitches();
+ 
++    // dArkOS (068): the frame skip reads it at each frame.
++    VideoCore::FrameSkip::setting.store(
++        LibRetro::FetchVariable(config::graphics::frame_skip, "auto") == config::disabled ? 0 : 1,
++        std::memory_order_relaxed);
++
+     Settings::values.use_disk_shader_cache =
+         LibRetro::FetchVariable(config::graphics::use_disk_shader_cache, config::enabled) ==
+         config::enabled;
+diff -ruN a/src/citra_libretro/emu_window/libretro_window.cpp b/src/citra_libretro/emu_window/libretro_window.cpp
+--- a/src/citra_libretro/emu_window/libretro_window.cpp	2026-12-17 09:33:44.912950280 +0300
++++ b/src/citra_libretro/emu_window/libretro_window.cpp	2026-12-20 16:29:10.479800478 +0300
+@@ -328,6 +328,15 @@
+     return false;
+ }
+ 
++void EmuWindow_LibRetro::SubmitDuplicateFrame() {
++    if (suppressPresentation) {
++        return;
++    }
++    submittedFrame = true;
++    LibRetro::UploadVideoFrame(nullptr, static_cast<unsigned>(width), static_cast<unsigned>(height),
++                               0);
++}
++
+ bool EmuWindow_LibRetro::HasSubmittedFrame() {
+     bool state = submittedFrame;
+     submittedFrame = false;
+diff -ruN a/src/citra_libretro/emu_window/libretro_window.h b/src/citra_libretro/emu_window/libretro_window.h
+--- a/src/citra_libretro/emu_window/libretro_window.h	2026-12-17 09:23:44.500676715 +0300
++++ b/src/citra_libretro/emu_window/libretro_window.h	2026-12-20 16:29:10.479800478 +0300
+@@ -45,6 +45,9 @@
+     /// States whether a frame has been submitted. Resets after call.
+     bool HasSubmittedFrame();
+ 
++    /// dArkOS (068): ends the frame without a new picture: the frontend shows its last one again.
++    void SubmitDuplicateFrame();
++
+     /// Flags that the framebuffer should be cleared.
+     bool NeedsClearing() const override;
+ 
+diff -ruN a/src/citra_libretro/environment.cpp b/src/citra_libretro/environment.cpp
+--- a/src/citra_libretro/environment.cpp	2026-12-20 11:24:38.401135599 +0300
++++ b/src/citra_libretro/environment.cpp	2026-12-20 16:29:10.479800478 +0300
+@@ -162,6 +162,10 @@
+     return environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE, &updated) && updated;
+ }
+ 
++bool GetThrottleState(retro_throttle_state* state) {
++    return environ_cb(RETRO_ENVIRONMENT_GET_THROTTLE_STATE, state);
++}
++
+ bool Shutdown() {
+     return environ_cb(RETRO_ENVIRONMENT_SHUTDOWN, NULL);
+ }
+diff -ruN a/src/citra_libretro/environment.h b/src/citra_libretro/environment.h
+--- a/src/citra_libretro/environment.h	2026-12-19 20:40:49.032652144 +0300
++++ b/src/citra_libretro/environment.h	2026-12-20 16:29:10.479800478 +0300
+@@ -106,6 +106,10 @@
+ /// Checks to see if the frontend configuration has been updated.
+ bool HasUpdatedConfig();
+ 
++/// dArkOS (068): how RetroArch paces the core now (RETRO_ENVIRONMENT_GET_THROTTLE_STATE); false
++/// when the frontend does not say.
++bool GetThrottleState(retro_throttle_state* state);
++
+ /// Returns the current framebuffer.
+ uintptr_t GetFramebuffer();
+ 
+diff -ruN a/src/video_core/gpu.cpp b/src/video_core/gpu.cpp
+--- a/src/video_core/gpu.cpp	2026-12-20 11:24:38.389135599 +0300
++++ b/src/video_core/gpu.cpp	2026-12-20 16:29:10.479800478 +0300
+@@ -35,6 +35,7 @@
+ #include "video_core/gpu.h"
+ #include "video_core/gpu_debugger.h"
+ #include "video_core/gpu_impl.h"
++#include "video_core/host_gpu_lag.h"
+ #include "video_core/pica/pica_core.h"
+ #include "video_core/pica/regs_lcd.h"
+ #include "video_core/renderer_base.h"
+@@ -925,6 +926,9 @@
+     : right_eye_disabler{std::make_unique<RightEyeDisabler>(*this)},
+       impl{std::make_unique<Impl>(system, emu_window, secondary_window)} {
+     RegisterVBlank();
++    // dArkOS (068): a new game starts the frame skip over (the libretro core runs the next game
++    // in the same process).
++    FrameSkip::Reset();
+ 
+     // Bind the rasterizer to the PICA GPU
+     impl->pica.BindRasterizer(impl->rasterizer);
+@@ -1451,6 +1455,8 @@
+         async->waiting_top = 0;
+     }
+     SyncShadow();
++    // dArkOS (068): nothing stays left out across a load (VideoCore::FrameSkip::Reset).
++    FrameSkip::Reset();
+     // The emulated system around the GPU was rebuilt: its vblank event goes on the new timing
+     // (the loaded state then replaces the event queue), every cached surface is dropped
+     // without a flush (the loaded memory replaces what it holds), and the state the PICA core
+@@ -2019,6 +2025,27 @@
+ 
+ void GPU::SetBufferSwapNow(u32 screen_id, const Service::GSP::FrameBufferInfo& info,
+                            bool count_frame) {
++    // dArkOS (068): the screens' framebuffers, for the frame skip (400 lines on the top screen,
++    // 320 below), and its turn of frame (VideoCore::FrameSkip::Turn), where the frame's draws,
++    // fills and transfers run: with the worker split, queued behind them on the draw stage.
++    {
++        const u32 lines = screen_id == 0 ? 400u : 320u;
++        if (const auto left = VirtualToPhysicalAddress(info.address_left, info.stride)) {
++            FrameSkip::NoteScreenTarget(*left, info.stride * lines);
++        }
++        if (info.address_right != 0 && info.address_right != info.address_left) {
++            if (const auto right = VirtualToPhysicalAddress(info.address_right, info.stride)) {
++                FrameSkip::NoteScreenTarget(*right, info.stride * lines);
++            }
++        }
++    }
++    if (screen_id == 0) {
++        if (draw && !t_draw_stage) {
++            draw->Enqueue([] { FrameSkip::Turn(); });
++        } else {
++            FrameSkip::Turn();
++        }
++    }
+     // The GSP module does not apply a framebuffer outside GPU visible memory. The right address
+     // is used only for the top screen in stereoscopic mode and when it is not zero.
+     // Otherwise the left address is used for both eyes.
+@@ -2348,6 +2375,240 @@
+     }
+ }
+ 
++namespace {
++/// dArkOS (068): GammaOS's automatic frame skip, decided for the next frame at the frame's first
++/// transfer of its scene out of a top screen sized buffer (GPU::ExecuteTransfer) and applied at
++/// the next top screen swap (VideoCore::FrameSkip::Turn). Their simple rule by the host's lag
++/// (their sys.gammaos.azahar_nano.frameskip_rule=lag; their default, a cost model fed by their
++/// own frame pacer, is not ported): on at once when the game runs under 98 % with the host over
++/// a frame behind, off after a second with the host under 8 ms behind; while on, a frame is
++/// left out when the host is 8 ms or more behind and the emulation itself is 8 ms or more
++/// behind real time and under 90 % (FrameSkip::Behind and the speed: a game that keeps up
++/// or nearly does loses no picture), never two in a row. The host's "behind": the host GPU's own lag (the oldest submission not finished,
++/// HostGpuLag::Ns) or twice the emulation thread's wait for the host each refresh (the GPU
++/// worker at the vertical blank and the Vulkan worker at the frame's tick). On the RG52 Mini
++/// the GPU is the limit far under half speed too (Luigi's Mansion 2's title screen: Mali at
++/// 95 %, a fifth of full speed), so the frame skip runs there as well (GammaOS leaves a game
++/// under half speed alone, as a load, a pause or a menu).
++/// sys_gammaos_azahar_nano_frameskip_deep=1: a second frame in a row may go too while the host is
++/// 33.4 ms (=<n>, 2 to 60: n ms) behind and the game runs under 95 %; never three.
++/// sys_gammaos_azahar_nano_frameskip_force=1: every other frame from the start (tests).
++/// Log: "frame skip:" lines at each change and every 2 s while it may run.
++void DecideFrameSkip() {
++    namespace FS = FrameSkip;
++    using Clock = std::chrono::steady_clock;
++    constexpr auto relaxed = std::memory_order_relaxed;
++    const Clock::time_point now = Clock::now();
++    const u64 vb = HostGpuLag::vblanks.load(relaxed);
++    // (what the decision keeps between frames; a load or a new game starts it over)
++    enum Why : u32 {
++        Lag, Deep, Force, AfterSkip, LagLow, OnTime, ModeOff, Burst, Resting, WhyCount
++    };
++    static u32 generation = ~0u;
++    static Clock::time_point since{}, caught_up_since{}, window{}, last_burst{}, rest_until{};
++    static Clock::time_point turned_off_at{};
++    static int calm_s = 1;
++    static u64 vblanks_since = 0, presented_seen = 0, frames_seen = 0, left_out_seen = 0;
++    static double speed = 1.0;
++    static bool active = false, last = false, allowed = true, window_active = false;
++    static u32 run = 0, burst = 0, quiet = 0;
++    static std::array<u32, WhyCount> why{};
++    if (generation != FS::generation.load(relaxed)) {
++        generation = FS::generation.load(relaxed);
++        since = caught_up_since = window = now;
++        last_burst = rest_until = turned_off_at = Clock::time_point{};
++        calm_s = 1;
++        vblanks_since = vb;
++        presented_seen = FS::presented.load(relaxed);
++        frames_seen = FS::frames.load(relaxed);
++        left_out_seen = FS::left_out_frames.load(relaxed);
++        speed = 1.0;
++        active = last = window_active = false;
++        run = burst = quiet = 0;
++        why = {};
++    }
++    // The emulated speed over the last half second: emulated refreshes against the host clock.
++    const double span = std::chrono::duration<double>(now - since).count();
++    if (span >= 0.5) {
++        speed = static_cast<double>(vb - vblanks_since) / (span * 59.8261);
++        vblanks_since = vb;
++        since = now;
++    }
++    const u64 gpu_lag = HostGpuLag::Ns();
++    const u32 drain_us = FS::drain_wait_us.load(relaxed);
++    const u32 tick_us = FS::tick_wait_us.load(relaxed);
++    const u32 present_us = FS::present_wait_us.load(relaxed);
++    // (the present's wait is RetroArch's vertical sync as much as the GPU: 11.5 ms a refresh in
++    // a game at full speed, which read as the host 23 ms behind and kept the frame skip on)
++    const u64 wait_lag = (static_cast<u64>(drain_us) + tick_us) * 2000ull;
++    const u64 lag = std::max(gpu_lag, wait_lag);
++
++    // Not at all: the core option is Off (or sys_gammaos_azahar_nano_frameskip=0), RetroArch does
++    // not pace the core normally (fast forward, slow motion, frame stepping, rewind), or the
++    // renderer cannot hold a present (only the Vulkan one does).
++    const bool setting_on = FS::SettingOn();
++    const bool frontend_normal = FS::frontend_normal.load(relaxed);
++    const bool vulkan = Settings::values.graphics_api.GetValue() == Settings::GraphicsAPI::Vulkan;
++    const bool now_allowed = setting_on && frontend_normal && vulkan;
++    if (now_allowed != allowed) {
++        allowed = now_allowed;
++        LOG_INFO(HW_GPU, "frame skip: {} at frame {}{}", now_allowed ? "allowed" : "not allowed", vb,
++                 now_allowed        ? ""
++                 : !setting_on      ? " (the core option is Off)"
++                 : !frontend_normal ? " (RetroArch fast forward, slow motion, frame stepping or rewind)"
++                                    : " (not the Vulkan renderer)");
++    }
++    if (!now_allowed) {
++        if (active) {
++            LOG_INFO(HW_GPU, "frame skip: off at frame {} (not allowed)", vb);
++        }
++        active = last = false;
++        run = burst = quiet = 0;
++        FS::mode_on.store(false, relaxed);
++        FS::pending_skip = false;
++        FS::pending_measured = true;
++        window = now;
++        return;
++    }
++
++    // Screens held: no picture handed to RetroArch over the last five frames while frames are
++    // left out (a game whose chain of work runs on past its swap, see FrameSkip::ReadsLeftOut,
++    // or whose pictures go through buffers that are not refreshed): four frames drawn in a row;
++    // a second time within 3 s, the frame skip rests for 10 s. (Five: with every other frame
++    // left out every other present is held anyway, and a picture that reaches the screen one
++    // refresh late already makes three in a row.)
++    const u64 presented = FS::presented.load(relaxed);
++    quiet = presented != presented_seen ? 0 : quiet + 1;
++    presented_seen = presented;
++    if (active && quiet >= 5 && burst == 0) {
++        burst = 4;
++        quiet = 0;
++        if (last_burst != Clock::time_point{} && now - last_burst < std::chrono::seconds(3)) {
++            rest_until = now + std::chrono::seconds(10);
++            LOG_INFO(HW_GPU,
++                     "frame skip: no picture for 5 frames again at frame {}: resting for 10 s", vb);
++        } else {
++            LOG_INFO(HW_GPU, "frame skip: no picture for 5 frames at frame {}: 4 frames drawn", vb);
++        }
++        last_burst = now;
++    }
++
++    // On at once when the game runs under 98 percent with the host over a frame behind (at any
++    // speed: a load or a menu under half speed has the host idle, and Luigi's Mansion 2's title
++    // screen at a fifth of full speed has the emulation waiting 60 ms a refresh for the GPU
++    // worker); off after a second with the host under 8 ms behind. A second that was not enough
++    // (on again within 6 s) becomes 10 s, then 20 and 40; back to one after 30 s off.
++    const bool behind = lag > 16'700'000;
++    const bool slow = speed < 0.98 && behind;
++    if (lag >= 8'000'000) {
++        caught_up_since = now;
++    }
++    if (!active && slow) {
++        active = true;
++        caught_up_since = now;
++        if (turned_off_at != Clock::time_point{}) {
++            if (now - turned_off_at < std::chrono::seconds(6)) {
++                calm_s = calm_s < 10 ? 10 : std::min(calm_s * 2, 40);
++            } else if (now - turned_off_at > std::chrono::seconds(30)) {
++                calm_s = 1;
++            }
++        }
++        LOG_INFO(HW_GPU,
++                 "frame skip: on at frame {}: speed {:.1f} percent with the host behind (GPU "
++                 "{:.1f} ms, waits {:.1f} ms: worker {:.1f}, Vulkan {:.1f}; present {:.1f}); off "
++                 "after {} s caught up",
++                 vb, speed * 100.0, gpu_lag / 1e6, wait_lag / 1e6, drain_us / 1e3, tick_us / 1e3,
++                 present_us / 1e3, calm_s);
++    } else if (active && now - caught_up_since >= std::chrono::seconds(calm_s)) {
++        active = false;
++        turned_off_at = now;
++        LOG_INFO(HW_GPU,
++                 "frame skip: off at frame {}: the host under 8 ms behind for {} s (speed {:.1f} "
++                 "percent)",
++                 vb, calm_s, speed * 100.0);
++    }
++    FS::mode_on.store(active, relaxed);
++    window_active |= active;
++
++    static const u64 deep_ns = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("sys.gammaos.azahar_nano.frameskip_deep", v);
++        const int n = std::atoi(v);
++        return n == 1 ? u64{33'400'000} : n >= 2 && n <= 60 ? static_cast<u64>(n) * 1'000'000 : 0;
++    }();
++    static const bool force = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("sys.gammaos.azahar_nano.frameskip_force", v);
++        return v[0] == '1';
++    }();
++    bool skip = false;
++    Why w;
++    if (force) {
++        skip = !last;
++        w = skip ? Force : AfterSkip;
++    } else if (!active) {
++        w = ModeOff;
++    } else if (now < rest_until) {
++        w = Resting;
++    } else if (burst > 0) {
++        burst--;
++        w = Burst;
++    } else if (!last && lag >= 8'000'000 && (!FS::Behind() || speed >= 0.90)) {
++        // (the host lags, but the emulation keeps up with real time, or it runs near full speed:
++        // RetroArch runs the core once a display refresh, so a left-out frame and the next one
++        // take two refreshes unless both fit in one, and a frame left out at speed s buys
++        // 2 x (1/s - 1) refreshes: a whole one at 67 percent, a fifth at 90, a twelfth at 96,
++        // nothing at full speed with an old delay. Castlevania: Lords of Shadow at full speed
++        // lost four or five pictures a second by the host's lag alone, a third of them for
++        // eight seconds after a stall by the delay alone, and 20-27 in 20 s of play around two
++        // seconds at 92-95 percent with the limit at 96.)
++        w = OnTime;
++    } else if (!last && lag >= 8'000'000) {
++        skip = true;
++        w = Lag;
++    } else if (last && deep_ns != 0 && run == 1 && lag >= deep_ns && speed < 0.95) {
++        skip = true;
++        w = Deep;
++    } else {
++        w = last ? AfterSkip : LagLow;
++    }
++    run = skip ? run + 1 : 0;
++    last = skip;
++    why[w]++;
++
++    // Every 2 s: what was left out and why each frame was decided as it was.
++    if (now - window >= std::chrono::seconds(2)) {
++        const u64 frames = FS::frames.load(relaxed);
++        const u64 left_out = FS::left_out_frames.load(relaxed);
++        LOG_INFO(HW_GPU,
++                 "frame skip: {} of {} frames left out in {:.1f} s to frame {} (mode {}; speed "
++                 "{:.1f} percent, GPU {:.1f} ms behind, waits worker {:.1f} / Vulkan {:.1f} / present "
++                 "{:.1f} ms) left out: {} lag, {} deep, {} forced; drawn: {} after a skip, {} lag "
++                 "under 8 ms, {} on time, {} mode off, {} in a row, {} resting; presents held {}, shown out of "
++                 "date {}; transfers left out for reading left-out memory {}, kept for textures "
++                 "{}, draws into new buffers {}; held presents that ended retro_run {}, behind "
++                 "real time {:.1f} ms",
++                 left_out - left_out_seen, frames - frames_seen,
++                 std::chrono::duration<double>(now - window).count(), vb,
++                 window_active ? "on" : "off", speed * 100.0, gpu_lag / 1e6, drain_us / 1e3,
++                 tick_us / 1e3, present_us / 1e3, why[Lag], why[Deep], why[Force], why[AfterSkip],
++                 why[LagLow], why[OnTime], why[ModeOff], why[Burst], why[Resting],
++                 FS::held_presents.exchange(0, relaxed), FS::stale_shown.exchange(0, relaxed),
++                 FS::reads_left_out.exchange(0, relaxed), FS::sampled_kept.exchange(0, relaxed),
++                 FS::new_buffer_work.exchange(0, relaxed), FS::dupes.exchange(0, relaxed),
++                 FS::behind_ns.load(relaxed) / 1e6);
++        frames_seen = frames;
++        left_out_seen = left_out;
++        why = {};
++        window_active = active;
++        window = now;
++    }
++    // (applied at the next top screen swap, see FrameSkip::pending_skip)
++    FS::pending_skip = skip;
++    FS::pending_measured = true;
++}
++} // namespace
++
+ void GPU::MemoryFill(u32 index, u32 intr_index) {
+     // Check if a memory fill was triggered.
+     auto& config = impl->pica.regs.memory_fill_config[index];
+@@ -2371,8 +2632,19 @@
+ }
+ 
+ void GPU::ExecuteFill(const Pica::MemoryFillConfig& config, u32 intr_index) {
++    // dArkOS (068): the clear of a buffer drawn anew each frame, in a frame the host leaves out
++    // (VideoCore::FrameSkip), is left out: the buffer keeps the previous frame. Every fill is
++    // noted, so what transfers read after a left-out stretch is checked against it
++    // (FrameSkip::ReadsLeftOut).
++    const PAddr fill_start = config.GetStartAddress();
++    const PAddr fill_end = config.GetEndAddress();
++    const bool fill_left_out = FrameSkip::SkipsFill(fill_start);
++    if (fill_end > fill_start) {
++        FrameSkip::NoteTransferOut(fill_start, fill_end - fill_start, fill_left_out,
++                                   HostGpuLag::vblanks.load(std::memory_order_relaxed), false);
++    }
+     // Perform memory fill (unless nothing ever reads it, see Pica::DeadWork).
+-    if (!Dead().OnFill(config) && !impl->rasterizer->AccelerateFill(config)) {
++    if (!fill_left_out && !Dead().OnFill(config) && !impl->rasterizer->AccelerateFill(config)) {
+         impl->sw_blitter->MemoryFill(config);
+     }
+ 
+@@ -2418,8 +2690,57 @@
+     }
+ 
+     u64 delay{};
++    // dArkOS (068): a frame the host leaves out (VideoCore::FrameSkip): its transfers and copies
++    // onto the screens are left out like a transfer nothing reads, their interrupt kept; the
++    // memory they would have written is noted as out of date, so the screens keep the last
++    // picture shown (FrameSkip::NoteTransferOut, OutOfDate). A transfer reading memory a
++    // left-out stretch should have written is left out too (FrameSkip::ReadsLeftOut): the swap,
++    // where the decision changes, can fall inside the game's chain of work for a frame. A
++    // transfer into memory draws read as a texture (a picture made once and shown through other
++    // draws, FrameSkip::Sampled) is done in a skipped frame too, and its source counts as read
++    // from then on, unless the source itself is out of date.
++    u32 read_size;
++    if (config.is_texture_copy) {
++        const u32 row = config.texture_copy.input_width * 16;
++        const u32 gap = config.texture_copy.input_gap * 16;
++        const u32 rows = row ? (config.texture_copy.size + row - 1) / row : 0;
++        read_size = rows ? rows * (row + gap) - gap : static_cast<u32>(config.texture_copy.size);
++    } else {
++        read_size = config.input_width * config.input_height * BytesPerPixel(config.input_format);
++    }
++    const u32 write_size = config.is_texture_copy ? static_cast<u32>(config.texture_copy.size)
++                                                  : config.output_width * config.output_height *
++                                                        BytesPerPixel(config.output_format);
++    const u64 frame_now = HostGpuLag::vblanks.load(std::memory_order_relaxed);
++    if (!config.is_texture_copy) {
++        FrameSkip::NoteScreenSource(config.GetPhysicalInputAddress());
++    }
++    const bool feeds_texture =
++        FrameSkip::SampledOverlaps(config.GetPhysicalOutputAddress(), write_size);
++    if (feeds_texture) {
++        FrameSkip::NoteSampled(config.GetPhysicalInputAddress(), read_size);
++    }
++    const bool source_left_out =
++        FrameSkip::ReadsLeftOut(config.GetPhysicalInputAddress(), read_size, frame_now);
++    const bool reads_left_out = !FrameSkip::TransfersLeftOut() && source_left_out;
++    if (reads_left_out) {
++        FrameSkip::reads_left_out.fetch_add(1, std::memory_order_relaxed);
++    }
++    const bool kept_for_texture =
++        feeds_texture && FrameSkip::TransfersLeftOut() && !source_left_out;
++    if (kept_for_texture) {
++        FrameSkip::sampled_kept.fetch_add(1, std::memory_order_relaxed);
++    }
++    // (only a transfer onto a screen is left out with the frame; see FrameSkip::ScreenTarget)
++    const bool onto_screen =
++        !FrameSkip::ScreenOnly() ||
++        FrameSkip::ScreenTargetOverlaps(config.GetPhysicalOutputAddress(), write_size);
++    const bool skipped_frame =
++        (FrameSkip::TransfersLeftOut() && !kept_for_texture && onto_screen) || reads_left_out;
++    FrameSkip::NoteTransferOut(config.GetPhysicalOutputAddress(), write_size, skipped_frame,
++                               frame_now);
+     // Perform memory transfer (unless nothing ever reads it, see Pica::DeadWork).
+-    const bool dead = Dead().OnTransfer(config);
++    const bool dead = skipped_frame || Dead().OnTransfer(config);
+     if (dead) {
+         delay = DelayGenerator::CalculateDelayNanoseconds(
+             DelayGenerator::GetCopyMode(config.IsInputVRAM(), config.IsOutputVRAM()), true,
+@@ -2446,13 +2767,44 @@
+             config.input_width * config.input_height * BytesPerPixel(config.input_format));
+     }
+ 
++    // dArkOS (068): the first transfer out of a top screen sized buffer after the game's swap
++    // (400 x 240 stored turned, up to 256 x 416 with its padding, or a 256 x 512 buffer the top
++    // screen's 400 lines are taken out of: the frame's scene copied out) decides whether the
++    // next frame is left out (FrameSkip::pending_skip).
++    if (!config.is_texture_copy && !FrameSkip::pending_measured &&
++        config.GetPhysicalInputAddress() != 0) {
++        const u32 w = config.input_width.Value(), h = config.input_height.Value();
++        const bool top_out =
++            config.output_width.Value() == 240 && config.output_height.Value() == 400;
++        if ((w >= 240 && w <= 256 && h >= 400 && h <= 416) ||
++            (h >= 240 && h <= 256 && w >= 400 && w <= 416) ||
++            (top_out && w >= 240 && w <= 256 && h > 416 && h <= 512)) {
++            DecideFrameSkip();
++        }
++    }
++
+     // Complete transfer.
+     impl->signal_interrupt(Service::GSP::InterruptId::PPF, delay);
+ }
+ 
+ void GPU::VBlankCallback(std::uintptr_t user_data, s64 cycles_late) {
++    // dArkOS (068): the frame skip's clock (emulated refreshes), and the emulation thread's wait
++    // for the GPU worker here (VideoCore::FrameSkip::drain_wait_us).
++    HostGpuLag::vblanks.fetch_add(1, std::memory_order_relaxed);
++    FrameSkip::NoteRefresh();
++    const auto drain_begin = std::chrono::steady_clock::now();
+     // The frame's command lists must be done before it is presented.
+     AsyncDrain();
++    FrameSkip::NoteWaitSince(FrameSkip::drain_wait_us, drain_begin);
++    // (a frame left out for 8 refreshes with no top screen swap to end it: the game is not
++    // swapping that screen, e.g. only the bottom one changes; the frame's skip ends here, with
++    // the worker idle, or everything the game drew from then on would be left out)
++    if (FrameSkip::Skipping() &&
++        HostGpuLag::vblanks.load(std::memory_order_relaxed) -
++                FrameSkip::last_left_out.load(std::memory_order_relaxed) >= 8) {
++        FrameSkip::skipping.store(false, std::memory_order_relaxed);
++        LOG_INFO(HW_GPU, "frame skip: a frame left out for 8 refreshes without a swap: ended");
++    }
+     // Signal to GSP that GPU interrupt has occurred
+     impl->signal_interrupt(Service::GSP::InterruptId::PDC0, 0);
+     impl->signal_interrupt(Service::GSP::InterruptId::PDC1, 0);
+diff -ruN a/src/video_core/host_gpu_lag.h b/src/video_core/host_gpu_lag.h
+--- a/src/video_core/host_gpu_lag.h	1970-01-01 03:00:00.000000000 +0300
++++ b/src/video_core/host_gpu_lag.h	2026-12-20 16:29:10.467800477 +0300
+@@ -0,0 +1,636 @@
++// Copyright 2026 GammaOS
++// Licensed under GPLv3 or any later version
++// Refer to the LICENSE.txt file included.
++
++// dArkOS (068): GammaOS's automatic frame skip, from their azahar-nano (0eed216c,
++// video_core/host_gpu_lag.h), for the libretro core. What follows a frame left out through the
++// game's transfers to the screens is GammaOS's (their test record and trace are left out); the
++// decision (DecideFrameSkip in gpu.cpp) is their simple rule by the host's lag, with this core's
++// own signals, as the core has no pacer of its own under RetroArch.
++
++#pragma once
++
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++#include <cstdlib>
++#include <mutex>
++#include <sys/system_properties.h>
++
++namespace VideoCore::HostGpuLag {
++
++// How far the host GPU is behind: the nanoseconds the oldest submission that has not finished
++// has been pending, 0 when the GPU is idle or caught up (the Vulkan scheduler sets the source;
++// without one the lag reads 0).
++inline std::atomic<uint64_t (*)()> source{nullptr};
++
++inline uint64_t Ns() {
++    const auto f = source.load(std::memory_order_acquire);
++    return f ? f() : 0;
++}
++
++// Emulated vertical blanks so far (59.83 a second of emulated time): the frame skip's clock.
++inline std::atomic<uint64_t> vblanks{0};
++
++} // namespace VideoCore::HostGpuLag
++
++namespace VideoCore::FrameSkip {
++
++// dArkOS: the core option citra_frame_skip (1 Auto, 0 Off), read by the decision at each frame;
++// sys_gammaos_azahar_nano_frameskip=0 or 1 decides over it (tests).
++inline std::atomic<int> setting{1};
++// dArkOS: RetroArch paces the core normally (no fast forward, slow motion, frame stepping or
++// rewind: RETRO_ENVIRONMENT_GET_THROTTLE_STATE, asked in retro_run).
++inline std::atomic<bool> frontend_normal{true};
++
++inline bool SettingOn() {
++    static const int forced = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("sys.gammaos.azahar_nano.frameskip", v);
++        return v[0] == '0' ? 0 : v[0] == '1' ? 1 : -1;
++    }();
++    return forced >= 0 ? forced != 0 : setting.load(std::memory_order_relaxed) != 0;
++}
++
++// While a frame is left out, the host leaves out its GPU work whole: from the game's top screen
++// swap to the next, no draw, fill, transfer or copy onto the screens (and nothing they feed),
++// while every register write and interrupt is done, so game time and sound stay at full speed.
++// A framebuffer whose last transfer was left out still holds an older picture, so while it is
++// shown the present is held and the display keeps the last picture it showed (OutOfDate; in the
++// libretro core the frame is not handed to RetroArch: retro_run runs the next one while the
++// emulation is behind real time, else it ends with RetroArch's last picture shown again).
++inline std::atomic<bool> skipping{false};
++// dArkOS: the frame that ended at the last top screen swap was left out (the right eye
++// disabler and the rasterizer's eye counters do not count it, patch 069).
++inline std::atomic<bool> ended_left_out{false};
++// (counted for the log: frames turned, frames left out)
++inline std::atomic<uint64_t> frames{0};
++inline std::atomic<uint64_t> left_out_frames{0};
++// The decision's mode is on (leaving frames out now and then, until the host has caught up).
++inline std::atomic<bool> mode_on{false};
++
++inline bool Skipping() {
++    return skipping.load(std::memory_order_relaxed);
++}
++
++// dArkOS: the emulation thread's waits for the host each refresh, averaged over the last few, in
++// microseconds: for the GPU worker at the vertical blank (drain), for the Vulkan worker at the
++// frame's tick (tick) and in the present (present). With the GPU the limit the time goes into
++// the first two as much as into the GPU's own lag; the third is the frontend's vertical sync
++// as well and is only logged.
++inline std::atomic<uint32_t> drain_wait_us{0};
++inline std::atomic<uint32_t> tick_wait_us{0};
++inline std::atomic<uint32_t> present_wait_us{0};
++inline void NoteWaitSince(std::atomic<uint32_t>& average,
++                          std::chrono::steady_clock::time_point begin) {
++    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
++                        std::chrono::steady_clock::now() - begin)
++                        .count();
++    const uint32_t now_us = static_cast<uint32_t>(us < 0 ? 0 : us > 1'000'000 ? 1'000'000 : us);
++    const uint32_t before = average.load(std::memory_order_relaxed);
++    average.store(before - before / 4 + now_us / 4, std::memory_order_relaxed);
++}
++
++// dArkOS: the renderer's presents: done (handed to RetroArch), held because a shown screen's
++// memory was out of date (and the run of those up to now), and shown out of date anyway after
++// the most held in a row.
++inline std::atomic<uint64_t> presented{0};
++inline std::atomic<uint32_t> held_presents{0};
++inline std::atomic<uint32_t> held_frames{0};
++inline std::atomic<uint32_t> stale_shown{0};
++
++// dArkOS: how far the emulation is behind real time, in nanoseconds, kept at each emulated
++// refresh on the emulation thread (NoteRefresh) and never more than two refreshes either way.
++// RetroArch calls retro_run once a display refresh and a held present runs the next frame inside
++// the same retro_run: right while the game is behind (two frames in one slow retro_run), wrong
++// when it keeps up (a game at full speed ran at 150 percent with every other present held). So
++// a held present goes on only while the emulation is behind (Behind); otherwise retro_run ends
++// with RetroArch's last picture shown again (dupe_wanted, taken in retro_run).
++inline std::atomic<int64_t> behind_ns{0};
++inline std::atomic<bool> dupe_wanted{false};
++inline std::atomic<uint32_t> dupes{0}; // (counted for the log)
++inline void NoteRefresh() {
++    static std::chrono::steady_clock::time_point last{};
++    constexpr int64_t refresh_ns = 16'715'112; // (1 s / 59.8261)
++    const auto now = std::chrono::steady_clock::now();
++    int64_t behind = behind_ns.load(std::memory_order_relaxed);
++    if (last != std::chrono::steady_clock::time_point{}) {
++        behind += std::chrono::duration_cast<std::chrono::nanoseconds>(now - last).count() -
++                  refresh_ns;
++    }
++    last = now;
++    behind = behind > 2 * refresh_ns ? 2 * refresh_ns : behind < -refresh_ns ? -refresh_ns : behind;
++    behind_ns.store(behind, std::memory_order_relaxed);
++}
++inline bool Behind() {
++    return behind_ns.load(std::memory_order_relaxed) >= 8'000'000;
++}
++
++// Whether a draw or a fill was left out since the last decision (the drawing thread's): every
++// transfer up to the next decision is left out too, so no transfer carries a buffer whose draws
++// were left out onto the screen.
++inline std::atomic<bool> left_out_since_decision{false};
++
++// The decision for the next frame, measured where the frame's scene is first copied out and
++// applied at the next top screen swap (Turn), where the frame after starts. The drawing
++// thread's only.
++inline bool pending_skip = false;
++inline bool pending_measured = false;
++inline bool TransfersLeftOut() {
++    return Skipping() || left_out_since_decision.load(std::memory_order_relaxed);
++}
++
++// The memory written by recent transfers and copies, with whether the latest one into it was
++// left out (then it holds an older picture than the game means it to) and the frame it was.
++// Matched by range: a screen is shown from inside what a transfer wrote, not from its start.
++struct TransferOut {
++    uint32_t addr;
++    uint32_t end;
++    bool left_out;
++    uint64_t frame;
++    uint64_t order; // the newest note covering an address decides
++    bool transfer;  // a transfer or copy (the screens look only at these); else a fill or a draw
++};
++inline std::mutex transfer_out_lock;
++inline TransferOut transfer_outs[48]{};
++inline uint64_t transfer_out_order = 0;
++
++/// A transfer or copy writing [addr, addr + size): done, or left out in a skipped frame (at this
++/// frame). Also a fill or a draw (transfer false): only what transfers read looks at those.
++inline void NoteTransferOut(uint32_t addr, uint32_t size, bool left_out, uint64_t frame,
++                            bool transfer = true) {
++    if (addr == 0 || size == 0) {
++        return;
++    }
++    const uint32_t end = addr + size;
++    std::lock_guard lock{transfer_out_lock};
++    const uint64_t order = ++transfer_out_order;
++    TransferOut* slot = nullptr;
++    for (TransferOut& t : transfer_outs) {
++        if (t.addr == addr && t.end == end && t.transfer == transfer) {
++            slot = &t;
++            break;
++        }
++    }
++    if (!slot) {
++        if (!left_out) {
++            // (memory never left out needs no note: up to date unless a note says not; a note
++            // over part of it is overruled by this newer one)
++            bool overlaps = false;
++            for (const TransferOut& t : transfer_outs) {
++                if (t.left_out && t.addr < end && addr < t.end) {
++                    overlaps = true;
++                    break;
++                }
++            }
++            if (!overlaps) {
++                return;
++            }
++        }
++        // the oldest note makes room
++        slot = &transfer_outs[0];
++        for (TransferOut& t : transfer_outs) {
++            if (t.order < slot->order) {
++                slot = &t;
++            }
++        }
++    }
++    *slot = {addr, end, left_out, frame, order, transfer};
++}
++
++// The frame (HostGpuLag::vblanks) a frame was last left out at, 0 before any (set at the turn
++// that starts it; GammaOS set it at the decision, a frame earlier).
++inline std::atomic<uint64_t> last_left_out{0};
++
++// Transfers and copies left out because they read memory a left-out stretch should have written
++// (ReadsLeftOut), and draws or transfers kept in a left-out frame because draws read what they
++// write as a texture (Sampled), counted for the log.
++inline std::atomic<uint32_t> reads_left_out{0};
++inline std::atomic<uint32_t> sampled_kept{0};
++
++/// Whether memory a transfer or copy is about to read, [addr, addr + size), holds what a skipped
++/// stretch left out in the last two frames, not written since. The game's chain of work for a
++/// frame does not end at its swap, where the decision changes: such a transfer is left out as
++/// well and noted like one, so what it would have written counts as out of date in turn and the
++/// screen keeps its last picture. Two frames at most (a game that copies its picture through a
++/// work buffer every frame would otherwise never end the chain).
++inline bool ReadsLeftOut(uint32_t addr, uint32_t size, uint64_t now) {
++    if (addr == 0 || size == 0) {
++        return false;
++    }
++    const uint64_t last = last_left_out.load(std::memory_order_relaxed);
++    if (last == 0 || now - last > 2) {
++        return false;
++    }
++    const uint32_t end = addr + size;
++    std::lock_guard lock{transfer_out_lock};
++    for (const TransferOut& t : transfer_outs) {
++        if (!t.left_out || now - t.frame > 2 || t.end <= addr || end <= t.addr) {
++            continue;
++        }
++        // (a newer note that was done and covers the whole overlap overrules this one)
++        const uint32_t from = addr > t.addr ? addr : t.addr;
++        const uint32_t to = end < t.end ? end : t.end;
++        bool written_since = false;
++        for (const TransferOut& d : transfer_outs) {
++            if (!d.left_out && d.order > t.order && d.addr <= from && to <= d.end) {
++                written_since = true;
++                break;
++            }
++        }
++        if (!written_since) {
++            return true;
++        }
++    }
++    return false;
++}
++
++/// Whether the memory a screen is about to be shown from, [addr, addr + size), is out of date: a
++/// transfer into part of it was left out in the last few frames and not done since. The
++/// screen's present is then held, so the display keeps the last picture it really showed (no
++/// other memory stands in: after a cut it may already hold something else).
++inline bool OutOfDate(uint32_t addr, uint32_t size, uint64_t now) {
++    const uint64_t last = last_left_out.load(std::memory_order_relaxed);
++    if (last == 0 || now - last > 8) {
++        return false;
++    }
++    const uint32_t end = addr + size;
++    std::lock_guard lock{transfer_out_lock};
++    for (const TransferOut& t : transfer_outs) {
++        if (t.transfer && t.left_out && now - t.frame <= 8 && t.addr < end && addr < t.end) {
++            return true;
++        }
++    }
++    return false;
++}
++
++// The colour buffers drawn into lately, one bit a frame (bit 0: this frame), on the drawing
++// thread only.
++struct Target {
++    uint32_t addr;
++    uint32_t frames;
++};
++inline Target targets[32]{};
++
++// Draws a skipped frame would leave out in a buffer not drawn into in any of the 8 frames before
++// (a picture taken once at a cut or a scene change): counted for the log, and done while
++// sys_gammaos_azahar_nano_frameskip_keep_new is 1.
++inline std::atomic<uint32_t> new_buffer_work{0};
++inline bool KeepNewBuffers() {
++    static const bool keep = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("sys.gammaos.azahar_nano.frameskip_keep_new", v);
++        return v[0] == '1';
++    }();
++    return keep;
++}
++
++/// The buffer's history before this frame: true when none of the 8 frames before drew into it.
++inline bool NewBuffer(uint32_t addr) {
++    for (const Target& t : targets) {
++        if (t.addr == addr) {
++            return ((t.frames >> 1) & 0xFFu) == 0;
++        }
++    }
++    return true;
++}
++
++/// At each frame's turn (the drawing thread): every buffer's history moves on a frame.
++inline void NextFrame() {
++    for (Target& t : targets) {
++        t.frames <<= 1;
++        if (t.frames == 0) {
++            t.addr = 0;
++        }
++    }
++}
++
++// Memory that draws have read as a texture lately: drawing into (and filling) memory read as a
++// texture in the last 10 seconds is never left out (a picture drawn into a buffer and shown
++// through other draws in the frames after: Luigi's Mansion: Dark Moon's bottom screen map).
++// sys_gammaos_azahar_nano_frameskip_sampled=0 leaves it out as well (tests).
++struct SampledRange {
++    uint32_t addr;
++    uint32_t end;
++    uint64_t frame;
++};
++inline SampledRange sampled_ranges[16]{};
++inline std::mutex sampled_lock;
++inline bool KeepSampled() {
++    static const bool keep = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("sys.gammaos.azahar_nano.frameskip_sampled", v);
++        return v[0] != '0';
++    }();
++    return keep;
++}
++
++/// A draw reads [addr, addr + size) as a texture (the drawing thread, every draw, skipped or not).
++inline void NoteSampled(uint32_t addr, uint32_t size) {
++    if (addr == 0 || size == 0) {
++        return;
++    }
++    const uint64_t now = HostGpuLag::vblanks.load(std::memory_order_relaxed);
++    // dArkOS: most draws sample what the draws before them did: each address is noted once a
++    // refresh (the lock is taken for a new one only).
++    thread_local uint32_t seen_addr[4]{};
++    thread_local uint64_t seen_frame[4]{};
++    thread_local uint32_t seen_next = 0;
++    for (uint32_t i = 0; i < 4; ++i) {
++        if (seen_addr[i] == addr && seen_frame[i] == now) {
++            return;
++        }
++    }
++    seen_addr[seen_next] = addr;
++    seen_frame[seen_next] = now;
++    seen_next = (seen_next + 1) & 3;
++    std::lock_guard lock{sampled_lock};
++    SampledRange* oldest = &sampled_ranges[0];
++    for (SampledRange& r : sampled_ranges) {
++        if (r.addr == addr) {
++            r.end = addr + size;
++            r.frame = now;
++            return;
++        }
++        if (r.frame < oldest->frame) {
++            oldest = &r;
++        }
++    }
++    *oldest = {addr, addr + size, now};
++}
++
++/// Whether [addr, addr + size) overlaps memory read as a texture in the last 600 refreshes.
++inline bool SampledOverlaps(uint32_t addr, uint32_t size) {
++    if (addr == 0 || size == 0 || !KeepSampled()) {
++        return false;
++    }
++    const uint64_t now = HostGpuLag::vblanks.load(std::memory_order_relaxed);
++    const uint32_t end = addr + size;
++    std::lock_guard lock{sampled_lock};
++    for (const SampledRange& r : sampled_ranges) {
++        if (r.end != 0 && r.addr < end && addr < r.end && now - r.frame < 600) {
++            return true;
++        }
++    }
++    return false;
++}
++
++/// Whether memory starting at addr was read as a texture in the last 600 refreshes.
++inline bool Sampled(uint32_t addr) {
++    return SampledOverlaps(addr, 1);
++}
++
++/// The pictures the game puts on a screen: the sources of its display transfers. Frame skip
++/// leaves out only the drawing of these: a picture drawn into any other buffer reaches the
++/// screen through draws that sample it, often drawn once and shown for many frames after.
++/// sys_gammaos_azahar_nano_frameskip_screen_only=0: any buffer drawn anew each frame (tests).
++inline bool ScreenOnly() {
++    static const bool on = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("sys.gammaos.azahar_nano.frameskip_screen_only", v);
++        return v[0] != '0';
++    }();
++    return on;
++}
++struct ScreenSource {
++    uint32_t addr;
++    uint64_t frame;
++};
++inline std::array<ScreenSource, 16> screen_sources{};
++inline std::mutex screen_sources_lock;
++
++/// A display transfer read this address (the thread that runs the transfers).
++inline void NoteScreenSource(uint32_t addr) {
++    if (addr == 0) {
++        return;
++    }
++    const uint64_t now = HostGpuLag::vblanks.load(std::memory_order_relaxed);
++    std::lock_guard lock{screen_sources_lock};
++    ScreenSource* oldest = &screen_sources[0];
++    for (ScreenSource& s : screen_sources) {
++        if (s.addr == addr) {
++            s.frame = now;
++            return;
++        }
++        if (s.frame < oldest->frame) {
++            oldest = &s;
++        }
++    }
++    *oldest = {addr, now};
++}
++
++/// Whether a display transfer read this address in the last 120 refreshes.
++inline bool ScreenSourceRecently(uint32_t addr) {
++    const uint64_t now = HostGpuLag::vblanks.load(std::memory_order_relaxed);
++    std::lock_guard lock{screen_sources_lock};
++    for (const ScreenSource& s : screen_sources) {
++        if (s.addr == addr && s.addr != 0 && now - s.frame < 120) {
++            return true;
++        }
++    }
++    return false;
++}
++
++/// The screens' framebuffers (from the game's buffer swaps): in a skipped frame only a transfer
++/// into one of them is left out; a transfer anywhere else makes a picture the game keeps (a
++/// texture, a map) and is done, as is the drawing of its source.
++struct ScreenTarget {
++    uint32_t addr;
++    uint32_t end;
++    uint64_t frame;
++};
++inline std::array<ScreenTarget, 8> screen_targets{};
++
++/// A buffer swap named this framebuffer (the thread that runs GPU commands, in order with the
++/// transfers).
++inline void NoteScreenTarget(uint32_t addr, uint32_t size) {
++    if (addr == 0 || size == 0) {
++        return;
++    }
++    const uint64_t now = HostGpuLag::vblanks.load(std::memory_order_relaxed);
++    std::lock_guard lock{screen_sources_lock};
++    ScreenTarget* oldest = &screen_targets[0];
++    for (ScreenTarget& t : screen_targets) {
++        if (t.addr == addr) {
++            t.end = addr + size;
++            t.frame = now;
++            return;
++        }
++        if (t.frame < oldest->frame) {
++            oldest = &t;
++        }
++    }
++    *oldest = {addr, addr + size, now};
++}
++
++/// Whether [addr, addr + size) overlaps a screen's framebuffer named in the last 120 refreshes.
++inline bool ScreenTargetOverlaps(uint32_t addr, uint32_t size) {
++    const uint64_t now = HostGpuLag::vblanks.load(std::memory_order_relaxed);
++    const uint32_t end = addr + size;
++    std::lock_guard lock{screen_sources_lock};
++    for (const ScreenTarget& t : screen_targets) {
++        if (t.addr != 0 && t.addr < end && addr < t.end && now - t.frame < 120) {
++            return true;
++        }
++    }
++    return false;
++}
++
++/// A draw into this colour buffer (the drawing thread): noted for this frame. True when it is
++/// left out (a skipped frame and a buffer drawn anew each frame that a screen shows).
++inline bool NoteDraw(uint32_t addr) {
++    if (addr == 0) {
++        return false;
++    }
++    Target* slot = nullptr;
++    for (Target& t : targets) {
++        if (t.addr == addr) {
++            slot = &t;
++            break;
++        }
++        if (!slot && t.addr == 0) {
++            slot = &t;
++        }
++    }
++    if (!slot) {
++        return false;
++    }
++    const bool fresh = slot->addr != addr || ((slot->frames >> 1) & 0xFFu) == 0;
++    slot->addr = addr;
++    slot->frames |= 1u;
++    if (!Skipping()) {
++        return false;
++    }
++    if (ScreenOnly() && !ScreenSourceRecently(addr)) {
++        return false;
++    }
++    if (Sampled(addr)) {
++        sampled_kept.fetch_add(1, std::memory_order_relaxed);
++        return false;
++    }
++    if (fresh) {
++        new_buffer_work.fetch_add(1, std::memory_order_relaxed);
++        if (KeepNewBuffers()) {
++            return false;
++        }
++    }
++    left_out_since_decision.store(true, std::memory_order_relaxed);
++    return true;
++}
++
++/// dArkOS: a draw done into this colour buffer, [addr, addr + size), within two frames of a frame
++/// left out (the drawing thread): the buffer is being drawn anew, so the note that a left-out
++/// frame skipped its drawing is overruled, once a buffer and refresh. In GammaOS only a fill or
++/// a transfer done into it overrules that note: in a game that clears its buffer by a draw (or
++/// not at all), the drawn frame's own transfer out of the buffer, right after a skipped frame,
++/// read as reading left-out memory and was left out too, so no new picture was shown while
++/// frames were left out. A transfer of the skipped frame's chain that runs after the swap still
++/// comes before the drawn frame's draws and is left out as before.
++/// sys_gammaos_azahar_nano_frameskip_draw_overrules=0: as GammaOS (tests).
++inline void NoteDrawDone(uint32_t addr, uint32_t size) {
++    static const bool on = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("sys.gammaos.azahar_nano.frameskip_draw_overrules", v);
++        return v[0] != '0';
++    }();
++    const uint64_t last = last_left_out.load(std::memory_order_relaxed);
++    if (!on || last == 0 || addr == 0) {
++        return;
++    }
++    const uint64_t now = HostGpuLag::vblanks.load(std::memory_order_relaxed);
++    if (now - last > 2) {
++        return;
++    }
++    thread_local uint32_t noted_addr = 0;
++    thread_local uint64_t noted_frame = ~0ull;
++    if (addr == noted_addr && now == noted_frame) {
++        return;
++    }
++    noted_addr = addr;
++    noted_frame = now;
++    NoteTransferOut(addr, size, false, now, false);
++}
++
++/// A fill starting at this address (the drawing thread): left out when it clears a buffer drawn
++/// anew each frame in a skipped frame.
++inline bool SkipsFill(uint32_t addr) {
++    if (!Skipping()) {
++        return false;
++    }
++    if (addr != 0 && KeepNewBuffers() && NewBuffer(addr)) {
++        return false;
++    }
++    if (ScreenOnly() && !ScreenSourceRecently(addr)) {
++        return false;
++    }
++    if (Sampled(addr)) {
++        return false;
++    }
++    left_out_since_decision.store(true, std::memory_order_relaxed);
++    return true;
++}
++
++/// The frame's turn at the game's top screen swap, on the thread that draws, in order with the
++/// frame's work: the decision measured in the frame before takes effect here, so everything the
++/// frame does after the swap (its fills, its draws and every transfer of its chain) goes by one
++/// decision. A frame that measured nothing (no scene copied out: a black frame, a load) is
++/// followed by a drawn one.
++inline void Turn() {
++    const bool skip = pending_measured && pending_skip;
++    pending_measured = false;
++    NextFrame();
++    ended_left_out.store(Skipping(), std::memory_order_relaxed);
++    skipping.store(skip, std::memory_order_relaxed);
++    left_out_since_decision.store(false, std::memory_order_relaxed);
++    frames.fetch_add(1, std::memory_order_relaxed);
++    if (skip) {
++        left_out_frames.fetch_add(1, std::memory_order_relaxed);
++        last_left_out.store(HostGpuLag::vblanks.load(std::memory_order_relaxed),
++                            std::memory_order_relaxed);
++    }
++}
++
++// dArkOS: bumped by Reset; the decision lets go of what it learned when it changes.
++inline std::atomic<uint32_t> generation{0};
++
++/// dArkOS: a state load or a new game: nothing stays left out and no note survives (GammaOS kept
++/// them over a load). The emulation thread, with the GPU worker drained.
++inline void Reset() {
++    skipping.store(false, std::memory_order_relaxed);
++    ended_left_out.store(false, std::memory_order_relaxed);
++    mode_on.store(false, std::memory_order_relaxed);
++    left_out_since_decision.store(false, std::memory_order_relaxed);
++    pending_skip = false;
++    pending_measured = false;
++    last_left_out.store(0, std::memory_order_relaxed);
++    held_frames.store(0, std::memory_order_relaxed);
++    behind_ns.store(0, std::memory_order_relaxed);
++    dupe_wanted.store(false, std::memory_order_relaxed);
++    drain_wait_us.store(0, std::memory_order_relaxed);
++    tick_wait_us.store(0, std::memory_order_relaxed);
++    present_wait_us.store(0, std::memory_order_relaxed);
++    {
++        std::lock_guard lock{transfer_out_lock};
++        for (TransferOut& t : transfer_outs) {
++            t = {};
++        }
++    }
++    for (Target& t : targets) {
++        t = {};
++    }
++    {
++        std::lock_guard lock{sampled_lock};
++        for (SampledRange& r : sampled_ranges) {
++            r = {};
++        }
++    }
++    {
++        std::lock_guard lock{screen_sources_lock};
++        screen_sources = {};
++        screen_targets = {};
++    }
++    generation.fetch_add(1, std::memory_order_relaxed);
++}
++
++} // namespace VideoCore::FrameSkip
+diff -ruN a/src/video_core/pica/pica_core.cpp b/src/video_core/pica/pica_core.cpp
+--- a/src/video_core/pica/pica_core.cpp	2026-12-19 20:40:49.044652145 +0300
++++ b/src/video_core/pica/pica_core.cpp	2026-12-20 16:29:10.475800478 +0300
+@@ -15,6 +15,7 @@
+ #include "core/core.h"
+ #include "core/memory.h"
+ #include "video_core/debug_utils/debug_utils.h"
++#include "video_core/host_gpu_lag.h"
+ #include "video_core/pica/pica_core.h"
+ #include "video_core/pica/vertex_loader.h"
+ #include "video_core/rasterizer_interface.h"
+@@ -1262,7 +1263,78 @@
+     return false;
+ }
+ 
++namespace {
++/// dArkOS (068): bytes of a texture of this size and format, 0 for a format with no known size
++/// (GammaOS's GammaTextureBytes, for VideoCore::FrameSkip).
++u32 FrameSkipTextureBytes(u32 width, u32 height, TexturingRegs::TextureFormat format) {
++    using Format = TexturingRegs::TextureFormat;
++    u32 bits = 0;
++    switch (format) {
++    case Format::RGBA8:
++        bits = 32;
++        break;
++    case Format::RGB8:
++        bits = 24;
++        break;
++    case Format::RGB5A1:
++    case Format::RGB565:
++    case Format::RGBA4:
++    case Format::IA8:
++    case Format::RG8:
++        bits = 16;
++        break;
++    case Format::I8:
++    case Format::A8:
++    case Format::IA4:
++    case Format::ETC1A4:
++        bits = 8;
++        break;
++    case Format::I4:
++    case Format::A4:
++    case Format::ETC1:
++        bits = 4;
++        break;
++    default:
++        return 0;
++    }
++    return width * height * bits / 8;
++}
++} // namespace
++
+ void PicaCore::DrawArrays(bool is_indexed) {
++    // dArkOS (068): GammaOS's frame skip (VideoCore::FrameSkip). Memory this draw reads as a
++    // texture is noted before anything may leave the draw out: the drawing of a picture another
++    // draw shows is never left out (FrameSkip::Sampled).
++    for (const auto& texture : regs.internal.texturing.GetTextures()) {
++        if (texture.enabled) {
++            VideoCore::FrameSkip::NoteSampled(
++                texture.config.GetPhysicalAddress(),
++                FrameSkipTextureBytes(texture.config.width, texture.config.height,
++                                      texture.format));
++        }
++    }
++    {
++        const auto& fb = regs.internal.framebuffer.framebuffer;
++        const PAddr color = fb.GetColorBufferPhysicalAddress();
++        const u32 color_size = fb.GetWidth() * fb.GetHeight() *
++                               FramebufferRegs::BytesPerColorPixel(fb.color_format.Value());
++        if (VideoCore::FrameSkip::NoteDraw(color)) {
++            // Drawing the game redoes each frame, in a frame the host leaves out. The colour
++            // buffer is noted as left out (once per buffer and frame): a transfer reading it after
++            // the swap is left out too (FrameSkip::ReadsLeftOut).
++            thread_local PAddr noted_buffer = 0;
++            thread_local u64 noted_frame = ~0ull;
++            const u64 frame = VideoCore::HostGpuLag::vblanks.load(std::memory_order_relaxed);
++            if (color != noted_buffer || frame != noted_frame) {
++                noted_buffer = color;
++                noted_frame = frame;
++                VideoCore::FrameSkip::NoteTransferOut(color, color_size, true, frame, false);
++            }
++            twin_skip_pending = false;
++            return;
++        }
++        VideoCore::FrameSkip::NoteDrawDone(color, color_size);
++    }
+     if (dead_work.OnDraw(regs.internal, regs.internal.pipeline.num_vertices, is_indexed)) {
+         // Never displayed: neither drawn nor counted as the expected stereo twin.
+         twin_skip_pending = false;
+diff -ruN a/src/video_core/renderer_vulkan/renderer_vulkan.cpp b/src/video_core/renderer_vulkan/renderer_vulkan.cpp
+--- a/src/video_core/renderer_vulkan/renderer_vulkan.cpp	2026-12-20 11:10:02.084923385 +0300
++++ b/src/video_core/renderer_vulkan/renderer_vulkan.cpp	2026-12-20 16:29:10.475800478 +0300
+@@ -10,6 +10,7 @@
+ #include "core/core.h"
+ #include "core/frontend/emu_window.h"
+ #include "video_core/gpu.h"
++#include "video_core/host_gpu_lag.h"
+ #include "video_core/pica/pica_core.h"
+ #include "video_core/renderer_vulkan/renderer_vulkan.h"
+ #include "video_core/renderer_vulkan/gammaos_lcd_shaders.h"
+@@ -1705,6 +1706,58 @@
+         held_incomplete = hold_present ? held_incomplete + 1 : 0;
+         if (hold_present) GammaStats::Add(GammaStats::HeldIncompleteFrames);
+     }
++    // dArkOS (068): a screen about to be shown from memory whose last transfer a left-out frame
++    // skipped (VideoCore::FrameSkip::OutOfDate) holds an older picture: the present is held, so
++    // RetroArch keeps the last picture (a whole frame shown again). While the emulation is behind
++    // real time retro_run goes on to the next frame; when it keeps up, retro_run ends there with
++    // the last picture again (FrameSkip::dupe_wanted), so a game never runs faster than full
++    // speed for its left-out frames. At most 6 refreshes in a row (a game at 20 frames a second
++    // shows each for 3); then the screen is shown as it is, and the frame skip draws frames in a
++    // row (DecideFrameSkip in gpu.cpp).
++    if (!hold_present && !Settings::values.gammaos_fast_forward) {
++        namespace FS = VideoCore::FrameSkip;
++        const u64 now = VideoCore::HostGpuLag::vblanks.load(std::memory_order_relaxed);
++        const auto& regs_lcd = pica.regs_lcd;
++        const auto stale = [&](u32 fb_id, bool right_eye) {
++            const auto& fb = pica.regs.framebuffer_config[fb_id];
++            const auto& fill = fb_id == 0 ? regs_lcd.color_fill_top : regs_lcd.color_fill_bottom;
++            if (fill.is_enabled) {
++                return false;
++            }
++            if (fb.address_right1 == 0 || fb.address_right2 == 0) {
++                right_eye = false;
++            }
++            const PAddr addr = fb.active_fb == 0
++                                   ? (right_eye ? fb.address_right1 : fb.address_left1)
++                                   : (right_eye ? fb.address_right2 : fb.address_left2);
++            return addr != 0 && FS::OutOfDate(addr, fb.stride * fb.height, now);
++        };
++        bool out_of_date = false;
++        if (FS::last_left_out.load(std::memory_order_relaxed) != 0) {
++            const auto& shown = render_window.GetFramebufferLayout();
++            const bool right_shown =
++                Settings::values.render_3d.GetValue() != Settings::StereoRenderOption::Off ||
++                Settings::values.mono_render_option.GetValue() ==
++                    Settings::MonoRenderOption::RightEye;
++            out_of_date = (shown.top_screen_enabled &&
++                           (stale(0, false) || (right_shown && stale(0, true)))) ||
++                          (shown.bottom_screen_enabled && stale(1, false));
++        }
++        if (out_of_date && FS::held_frames.load(std::memory_order_relaxed) < 6) {
++            hold_present = true;
++            FS::held_frames.fetch_add(1, std::memory_order_relaxed);
++            FS::held_presents.fetch_add(1, std::memory_order_relaxed);
++            if (!FS::Behind()) {
++                FS::dupe_wanted.store(true, std::memory_order_relaxed);
++                FS::dupes.fetch_add(1, std::memory_order_relaxed);
++            }
++        } else {
++            if (out_of_date) {
++                FS::stale_shown.fetch_add(1, std::memory_order_relaxed);
++            }
++            FS::held_frames.store(0, std::memory_order_relaxed);
++        }
++    }
+     const Layout::FramebufferLayout& layout = render_window.GetFramebufferLayout();
+ #ifdef ANDROID
+     const auto trace_tpre = std::chrono::steady_clock::now();
+@@ -1721,7 +1774,14 @@
+     }
+     const auto trace_t1 = std::chrono::steady_clock::now();
+ #endif
++    // dArkOS (068): the time in the present, for the log (FrameSkip::present_wait_us; in the
++    // libretro core it is RetroArch's own pacing as well, so the decision leaves it out)
++    const auto present_begin = std::chrono::steady_clock::now();
+     RenderToWindow(main_present_window, layout, Settings::values.turn_primary_180);
++    if (!hold_present) {
++        VideoCore::FrameSkip::NoteWaitSince(VideoCore::FrameSkip::present_wait_us, present_begin);
++        VideoCore::FrameSkip::presented.fetch_add(1, std::memory_order_relaxed);
++    }
+ #ifdef ANDROID
+     {
+         const double d = MsSince(trace_t1);
+diff -ruN a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp	2026-12-20 11:24:38.341135600 +0300
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp	2026-12-20 16:29:10.471800478 +0300
+@@ -25,6 +25,7 @@
+ #include "common/scope_exit.h"
+ #include <cstring>
+ #include "video_core/gpu.h"
++#include "video_core/host_gpu_lag.h"
+ #include "video_core/gammaos_snapshot.h"
+ #include "video_core/renderer_vulkan/vk_rasterizer.h"
+ #include "video_core/renderer_vulkan/vk_gammaos_stats.h"
+@@ -266,6 +267,8 @@
+         __system_property_get("persist.gammaos.azahar_nano.tick_wait", v);
+         return v[0] == '1' ? 1 : v[0] == '2' ? 2 : 0;
+     }();
++    // dArkOS (068): the wait, for the frame skip (VideoCore::FrameSkip::tick_wait_us)
++    const auto wait_begin = std::chrono::steady_clock::now();
+     if (wait_mode == 1 || res_cache.TickFrameNeedsIdleWorker()) {
+         scheduler.WaitWorker();
+     } else if (wait_mode == 0) {
+@@ -274,6 +277,7 @@
+         scheduler.WaitWorkerUpTo(previous_frame_mark);
+         previous_frame_mark = mark;
+     }
++    VideoCore::FrameSkip::NoteWaitSince(VideoCore::FrameSkip::tick_wait_us, wait_begin);
+     res_cache.TickFrame();
+     pipeline_cache.TickFrame();
+ }
+diff -ruN a/src/video_core/renderer_vulkan/vk_scheduler.cpp b/src/video_core/renderer_vulkan/vk_scheduler.cpp
+--- a/src/video_core/renderer_vulkan/vk_scheduler.cpp	2026-12-19 20:40:49.056652145 +0300
++++ b/src/video_core/renderer_vulkan/vk_scheduler.cpp	2026-12-20 16:29:10.471800478 +0300
+@@ -3,6 +3,7 @@
+ // Refer to the misc/licenses/gplv2.txt file included.
+ 
+ #include <cerrno>
++#include <chrono>
+ #include <mutex>
+ #include <sched.h>
+ #include <sys/system_properties.h>
+@@ -12,6 +13,7 @@
+ #include "common/microprofile.h"
+ #include "common/thread.h"
+ #include "video_core/renderer_vulkan/vk_instance.h"
++#include "video_core/host_gpu_lag.h"
+ #include "video_core/renderer_vulkan/vk_scheduler.h"
+ #ifdef HAVE_LIBRETRO
+ #include "citra_libretro/libretro_vk.h"
+@@ -24,6 +26,20 @@
+ 
+ namespace {
+ 
++s64 SteadyNs() {
++    return std::chrono::duration_cast<std::chrono::nanoseconds>(
++               std::chrono::steady_clock::now().time_since_epoch())
++        .count();
++}
++
++// dArkOS (068): the scheduler that reports VideoCore::HostGpuLag (the last one created).
++std::atomic<Scheduler*> g_lag_scheduler{nullptr};
++
++u64 SchedulerHostGpuLag() {
++    Scheduler* scheduler = g_lag_scheduler.load(std::memory_order_acquire);
++    return scheduler ? scheduler->HostGpuLagNs() : 0;
++}
++
+ std::unique_ptr<MasterSemaphore> MakeMasterSemaphore(const Instance& instance) {
+ #ifdef HAVE_LIBRETRO
+     return CreateLibRetroMasterSemaphore(instance);
+@@ -60,9 +76,30 @@
+         AcquireNewChunk();
+         worker_thread = std::jthread([this](std::stop_token token) { WorkerThread(token); });
+     }
++    g_lag_scheduler.store(this, std::memory_order_release);
++    VideoCore::HostGpuLag::source.store(&SchedulerHostGpuLag, std::memory_order_release);
+ }
+ 
+-Scheduler::~Scheduler() = default;
++Scheduler::~Scheduler() {
++    Scheduler* self = this;
++    g_lag_scheduler.compare_exchange_strong(self, nullptr, std::memory_order_acq_rel);
++}
++
++u64 Scheduler::HostGpuLagNs() {
++    // (the libretro master semaphore's wait thread keeps the known GPU tick current)
++    master_semaphore->Refresh();
++    const u64 oldest = master_semaphore->KnownGpuTick() + 1;
++    if (oldest >= master_semaphore->CurrentTick()) {
++        return 0;
++    }
++    std::scoped_lock lock{submit_times_mutex};
++    const auto& [tick, at] = submit_times[oldest % kSubmitTimes];
++    if (tick != oldest) {
++        return 0;
++    }
++    const s64 lag = SteadyNs() - at;
++    return lag > 0 ? static_cast<u64>(lag) : 0;
++}
+ 
+ void Scheduler::Flush(vk::Semaphore signal, vk::Semaphore wait) {
+     // When flushing, we only send data to the worker thread; no waiting is necessary.
+@@ -215,6 +252,10 @@
+ void Scheduler::SubmitExecution(vk::Semaphore signal_semaphore, vk::Semaphore wait_semaphore) {
+     state = StateFlags::AllDirty;
+     const u64 signal_value = master_semaphore->NextTick();
++    {
++        std::scoped_lock lock{submit_times_mutex};
++        submit_times[signal_value % kSubmitTimes] = {signal_value, SteadyNs()};
++    }
+ 
+     on_submit();
+ 
+diff -ruN a/src/video_core/renderer_vulkan/vk_scheduler.h b/src/video_core/renderer_vulkan/vk_scheduler.h
+--- a/src/video_core/renderer_vulkan/vk_scheduler.h	2026-12-19 20:40:49.056652145 +0300
++++ b/src/video_core/renderer_vulkan/vk_scheduler.h	2026-12-20 16:29:10.471800478 +0300
+@@ -4,6 +4,7 @@
+ 
+ #pragma once
+ 
++#include <array>
+ #include <atomic>
+ #include <condition_variable>
+ #include <functional>
+@@ -47,6 +48,10 @@
+     /// Waits for the given tick to trigger on the GPU.
+     void Wait(u64 tick);
+ 
++    /// dArkOS (068): nanoseconds the oldest unfinished submission has been pending, 0 when the
++    /// GPU has finished everything submitted (VideoCore::HostGpuLag; GammaOS's).
++    u64 HostGpuLagNs();
++
+     /// Sends currently recorded work to the worker thread.
+     void DispatchWork();
+ 
+@@ -222,6 +227,10 @@
+     std::atomic<u64> chunks_done{0};
+     std::mutex done_mutex;
+     std::condition_variable done_cv;
++    // dArkOS (068): submit times by tick, for HostGpuLagNs.
++    static constexpr std::size_t kSubmitTimes = 256;
++    std::array<std::pair<u64, s64>, kSubmitTimes> submit_times{};
++    std::mutex submit_times_mutex;
+     std::jthread worker_thread;
+     bool use_worker_thread;
+ };

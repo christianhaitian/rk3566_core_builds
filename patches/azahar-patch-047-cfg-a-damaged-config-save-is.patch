@@ -1,0 +1,73 @@
+dArkOS: CFG: a damaged config save (its block table outside the file) is formatted again, not read past the buffer
+
+From GammaOS 1.5.1's azahar-nano 1.0.9 (the GammaOS 1.5.1 source archive), ported onto
+1.13's tree (Azahar 2127.0.1 with azahar-patch-000..035).
+
+diff --git a/src/core/hle/service/cfg/cfg.cpp b/src/core/hle/service/cfg/cfg.cpp
+index 35461840..664e69f2 100644
+--- a/src/core/hle/service/cfg/cfg.cpp
++++ b/src/core/hle/service/cfg/cfg.cpp
+@@ -880,6 +880,9 @@ Result Module::CreateConfigBlock(u32 block_id, u16 size, AccessFlag access_flags
+             }
+         }
+ 
++        if (static_cast<u64>(offset) + size > cfg_config_file_buffer.size()) {
++            return ResultUnknown; // no room for the block (or a damaged table)
++        }
+         config->block_entries[config->total_entries].offset_or_data = offset;
+ 
+         // Write the data at the new offset
+@@ -1015,13 +1018,37 @@ Result Module::LoadConfigNANDSaveFile() {
+     // Read the file if it already exists
+     if (config_result.Succeeded()) {
+         auto config = std::move(config_result).Unwrap();
+-        config->Read(0, CONFIG_SAVEFILE_SIZE, cfg_config_file_buffer.data());
+-        return ResultSuccess;
++        const auto read = config->Read(0, CONFIG_SAVEFILE_SIZE, cfg_config_file_buffer.data());
++        // GammaOS: a device reset while the save was written (seen on the 1 GiB RG DS Plus) left
++        // a file of stale disk blocks, and its garbage block offsets sent CreateConfigBlock's
++        // memcpy outside the buffer. A save that does not hold together is formatted again.
++        if (read.Succeeded() && read.Unwrap() == CONFIG_SAVEFILE_SIZE && ConfigSaveIsValid()) {
++            return ResultSuccess;
++        }
++        LOG_ERROR(Service_CFG, "The CFG config save is damaged, formatting it with the defaults");
+     }
+ 
+     return FormatConfig();
+ }
+ 
++bool Module::ConfigSaveIsValid() const {
++    const auto* config = reinterpret_cast<const SaveFileConfig*>(cfg_config_file_buffer.data());
++    if (config->total_entries > CONFIG_FILE_MAX_BLOCK_ENTRIES ||
++        config->data_entries_offset < offsetof(SaveFileConfig, block_entries) ||
++        config->data_entries_offset > CONFIG_SAVEFILE_SIZE) {
++        return false;
++    }
++    for (u32 i = 0; i < config->total_entries; ++i) {
++        const auto& entry = config->block_entries[i];
++        if (entry.size > 4 &&
++            (entry.offset_or_data < config->data_entries_offset ||
++             static_cast<u64>(entry.offset_or_data) + entry.size > CONFIG_SAVEFILE_SIZE)) {
++            return false;
++        }
++    }
++    return true;
++}
++
+ void Module::LoadMCUConfig() {
+     FileUtil::IOFile mcu_data_file(
+         fmt::format("{}/mcu.dat", FileUtil::GetUserPath(FileUtil::UserPath::SysDataDir)), "rb");
+diff --git a/src/core/hle/service/cfg/cfg.h b/src/core/hle/service/cfg/cfg.h
+index 7ce1a552..f548ff6f 100644
+--- a/src/core/hle/service/cfg/cfg.h
++++ b/src/core/hle/service/cfg/cfg.h
+@@ -487,6 +487,9 @@ private:
+      * Open the config savegame file and load it to the memory buffer
+      * @returns Result indicating the result of the operation, 0 on success
+      */
++    /// True when the loaded config save's header and block table fit the file (GammaOS)
++    bool ConfigSaveIsValid() const;
++
+     Result LoadConfigNANDSaveFile();
+ 
+     /**

@@ -1,0 +1,532 @@
+dArkOS: async GPU mode 3: queued GPU output held until the worker ran it
+
+From gammaosnext (GammaOS azahar-nano: azahar-gpu-hold.diff of 2026-12-18 against their main
+3778142d, plus azahar-gpu-hold-review.diff, their fixes after our review), ported to this tree.
+Their analysis: async GPU mode 3 (interrupts raised at submit; the default on Mali,
+GPU::AsyncModeFromProps) tells the guest a fill, transfer or copy is done as soon as it is
+submitted. The Luigi's Mansion remake (2018) does a 128x128 DisplayTransfer from the end of VRAM
+(0x185F8000) into its linear heap (0x23A067F0) at boot, waits for PPF and goes on; with a fast CPU
+the worker, still setting up the host GPU, ran the transfer after the game had used those bytes:
+null command buffers, a black screen. With the holds the game plays in mode 3 (on dArkOS, native
+execution and the recompiler alike), so no title is excluded from the async GPU (GammaOS has
+dropped its exception as well). sys_gammaos_azahar_nano_async_gpu=0..3 still sets the mode, for
+A/B tests (GPU::AsyncModeFromProps).
+
+How:
+- At submit (Execute, mode 3 only), the FCRAM pages a queued fill, transfer or texture copy writes
+  are held (MemorySystem::RasterizerHoldRegion): every view of them becomes RasterizerCachedMemory
+  with neither a write nor a read pointer, so a CPU access takes the slow path, whose flush or
+  invalidate waits for the worker (GPU::CpuAccess). Native execution: the view of the page is shut
+  before the next stretch; the access faults and the recompiler carries the guest over it, through
+  the same slow path.
+- While a page is held, RasterizerMarkRegionCached and RasterizerMarkPageReadable (the GPU worker
+  calls them) only record the renderer's wishes; the release applies them. One mutex covers these
+  hooks, the holds and the page table list (Register/UnregisterPageTable: the worker walks the
+  list in the hooks); a bitmap lets any thread test a page without the lock. A new MemorySystem
+  clears the bitmap (it is the process's; the GPU of an earlier session may have gone away with
+  holds open, and the libretro core runs the next game in the same process).
+- Enqueue returns the job's number. The emulation thread ends the holds of finished jobs, in queue
+  order, in AsyncPoll, AsyncWaitProgress (mode 3 branch), the CacheFlush lag path and AsyncDrain;
+  with a split worker (gpu_split=1) only in AsyncDrain, after the draw stage is idle as well.
+- Still run on the emulation thread after a wait, when their output is in FCRAM: a DisplayTransfer
+  with the texture copy flag, or with an output format above RGBA4, and a TextureCopy without the
+  copy flag (their size is not in the command), and outputs over 8 MB. VRAM outputs are not held.
+  A TextureCopy with gaps is held up to the end of its last row, a row cut short counted whole.
+- sys_gammaos_azahar_nano_gpu_hold=0 turns it off (as before this patch).
+- Log: "gpu holds: N so far (...), P pages held now, W CPU accesses waited" for the first 8 holds
+  and every 1024th.
+
+Left out for this tree:
+- Their WriteMeetsSurface change: this tree's RasterizerFlushVirtualRegion has no such shortcut
+  (every CPU access to a cached page already waits for the worker); only the count of accesses to
+  held pages is kept, for the log line.
+- Their MakeCachedPageCurrent change: this tree has no native retry of cached pages (a fault goes
+  to the recompiler).
+- Their save drain in System::RunLoop: System::serialize already drains the worker before memory
+  is written (GPU::ClearAll -> AsyncDrain, which now ends every hold), in RunLoop's slot saves and
+  in retro_serialize (SaveStateBuffer) alike.
+- Their TopBufferWritten changes (this tree has no such function), and their "tk N" ticks in the
+  gx log lines (a diagnostic).
+- No fill_fails test: this tree queues every fill (its MemoryFill has no buffer check at submit).
+- Sizes are computed in 64 bits (a huge transfer or copy then runs on the emulation thread
+  instead of wrapping around to a small hold).
+
+Their numbers (RG52 Mini, GammaOS, stock kernel #49, mode 3, 30 s runs; holds on / off): Luigi's
+Mansion (2018) with the recompiler and warm-up 29.9 fps, title screen / black; with their NCE
+helper 29.9 fps / -; Super Mario 3D Land 61.8 / 60.8; Luigi's Mansion 2 32.8 / 29.9; Sonic
+Generations 29.9 / 29.9. CPU accesses that waited for the worker: Luigi's Mansion 156 per 1024
+holds, Super Mario 3D Land 25, Luigi's Mansion 2 1.
+
+diff --git a/src/core/memory.cpp b/src/core/memory.cpp
+index 9363a23b793c4157104f55c5f19146e88b36ebcd..ab63fd2bb9dedfd192144b4ddca06309b1df998b 100644
+--- a/src/core/memory.cpp
++++ b/src/core/memory.cpp
+@@ -371,6 +371,29 @@ void PageTable::ResyncFastmem() {
+     }
+ }
+ 
++namespace {
++// GammaOS async GPU: the FCRAM pages held for queued GPU writes (RasterizerHoldRegion), one bit
++// each, so that any thread can test a page without the lock; set and cleared under it.
++std::array<std::atomic<u64>, FCRAM_N3DS_SIZE / CITRA_PAGE_SIZE / 64> g_gpu_held{};
++std::atomic<u32> g_gpu_held_pages{0};
++std::atomic<u64> g_gpu_held_touches{0};
++
++bool GpuHeld(PAddr start, u32 size) {
++    if (g_gpu_held_pages.load(std::memory_order_acquire) == 0 || size == 0) {
++        return false;
++    }
++    const u64 end = std::min<u64>(u64{start} + size, FCRAM_N3DS_PADDR_END);
++    for (u64 page = std::max<u64>(start, FCRAM_PADDR) & ~u64{CITRA_PAGE_MASK}; page < end;
++         page += CITRA_PAGE_SIZE) {
++        const u32 index = static_cast<u32>((page - FCRAM_PADDR) >> CITRA_PAGE_BITS);
++        if (g_gpu_held[index >> 6].load(std::memory_order_acquire) & (u64{1} << (index & 63))) {
++            return true;
++        }
++    }
++    return false;
++}
++} // Anonymous namespace
++
+ class RasterizerCacheMarker {
+ public:
+     void Mark(VAddr addr, bool cached) {
+@@ -483,6 +506,16 @@ public:
+     std::shared_ptr<PageTable> current_page_table = nullptr;
+     RasterizerCacheMarker cache_marker;
+     std::vector<std::shared_ptr<PageTable>> page_table_list;
++    // GammaOS async GPU: the held FCRAM pages by index (see RasterizerHoldRegion): how many
++    // holds each, and whether the renderer's cache wants JIT reads of it direct (while held it
++    // only records its marks here; cache_marker keeps whether it caches the page at all).
++    struct GpuHold {
++        u32 count = 0;
++        bool readable = false;
++    };
++    std::mutex gpu_hold_mutex;
++    std::unordered_map<u32, GpuHold> gpu_holds;
++    u64 gpu_hold_total = 0;
+ 
+     std::shared_ptr<BackingMem> fcram_mem;
+     std::shared_ptr<BackingMem> vram_mem;
+@@ -693,6 +726,11 @@ public:
+             PAddr physical_start = paddr_region_start + (overlap_start - region_start);
+             u32 overlap_size = overlap_end - overlap_start;
+ 
++            // (an access to bytes a queued GPU job is still to write: counted for the hold log;
++            // CpuAccess waits for the worker, and the holds of what it finished end there)
++            if (GpuHeld(physical_start, overlap_size)) {
++                g_gpu_held_touches.fetch_add(1, std::memory_order_relaxed);
++            }
+             auto* rasterizer = renderer.Rasterizer();
+             system.GPU().CpuAccess(physical_start, overlap_size, mode != FlushMode::Invalidate,
+                                    mode != FlushMode::Flush);
+@@ -772,7 +810,16 @@ MemorySystem::Impl::Impl(Core::System& system_)
+     : system{system_}, fcram_mem(std::make_shared<BackingMemImpl<Region::FCRAM>>(*this)),
+       vram_mem(std::make_shared<BackingMemImpl<Region::VRAM>>(*this)),
+       n3ds_extra_ram_mem(std::make_shared<BackingMemImpl<Region::N3DS>>(*this)),
+-      dsp_mem(std::make_shared<BackingMemImpl<Region::DSP>>(*this)) {}
++      dsp_mem(std::make_shared<BackingMemImpl<Region::DSP>>(*this)) {
++    // (the held-page bits belong to the process: the GPU of an earlier session went away with
++    // holds of its own, and a game loaded after it must not find them; the libretro core runs
++    // the next game in the same process)
++    for (auto& word : g_gpu_held) {
++        word.store(0, std::memory_order_relaxed);
++    }
++    g_gpu_held_pages.store(0, std::memory_order_release);
++    g_gpu_held_touches.store(0, std::memory_order_relaxed);
++}
+ 
+ MemorySystem::MemorySystem(Core::System& system) : impl(std::make_unique<Impl>(system)) {}
+ MemorySystem::~MemorySystem() = default;
+@@ -935,10 +982,13 @@ MemoryRef MemorySystem::GetPointerForRasterizerCache(VAddr addr) const {
+ }
+ 
+ void MemorySystem::RegisterPageTable(std::shared_ptr<PageTable> page_table) {
++    // (the GPU worker walks the list when it marks pages: see RasterizerMarkRegionCached)
++    std::scoped_lock lock{impl->gpu_hold_mutex};
+     impl->page_table_list.push_back(page_table);
+ }
+ 
+ void MemorySystem::UnregisterPageTable(std::shared_ptr<PageTable> page_table) {
++    std::scoped_lock lock{impl->gpu_hold_mutex};
+     auto it = std::find(impl->page_table_list.begin(), impl->page_table_list.end(), page_table);
+     if (it != impl->page_table_list.end()) {
+         impl->page_table_list.erase(it);
+@@ -1372,12 +1422,26 @@ void MemorySystem::RasterizerMarkRegionCached(PAddr start, u32 size, bool cached
+     if (start == 0) {
+         return;
+     }
++    std::scoped_lock hold_lock{impl->gpu_hold_mutex};
+     FastmemBatch batch;
+ 
+     u32 num_pages = ((start + size - 1) >> CITRA_PAGE_BITS) - (start >> CITRA_PAGE_BITS) + 1;
+     PAddr paddr = start;
+ 
+     for (unsigned i = 0; i < num_pages; ++i, paddr += CITRA_PAGE_SIZE) {
++        // (a held page stays as the hold left it; the mark is applied when the hold ends, and a
++        // newly cached page holds no GPU-modified data yet, as below)
++        if (GpuHeld(paddr & ~CITRA_PAGE_MASK, 1)) {
++            const auto held =
++                impl->gpu_holds.find(((paddr & ~CITRA_PAGE_MASK) - FCRAM_PADDR) >> CITRA_PAGE_BITS);
++            if (held != impl->gpu_holds.end()) {
++                for (VAddr vaddr : PhysicalToVirtualAddressForRasterizer(paddr)) {
++                    impl->cache_marker.Mark(vaddr, cached);
++                }
++                held->second.readable = cached;
++                continue;
++            }
++        }
+         for (VAddr vaddr : PhysicalToVirtualAddressForRasterizer(paddr)) {
+             impl->cache_marker.Mark(vaddr, cached);
+             for (auto& page_table : impl->page_table_list) {
+@@ -1455,6 +1519,14 @@ void MemorySystem::RasterizerMarkPageReadable(PAddr paddr, bool readable) {
+     if (paddr == 0) {
+         return;
+     }
++    std::scoped_lock hold_lock{impl->gpu_hold_mutex};
++    if (GpuHeld(paddr, 1)) {
++        const auto held = impl->gpu_holds.find((paddr - FCRAM_PADDR) >> CITRA_PAGE_BITS);
++        if (held != impl->gpu_holds.end()) {
++            held->second.readable = readable;
++            return;
++        }
++    }
+     FastmemBatch batch;
+     for (VAddr vaddr : PhysicalToVirtualAddressForRasterizer(paddr)) {
+         const std::size_t index = vaddr >> CITRA_PAGE_BITS;
+@@ -1469,6 +1541,84 @@ void MemorySystem::RasterizerMarkPageReadable(PAddr paddr, bool readable) {
+     }
+ }
+ 
++void MemorySystem::RasterizerHoldRegion(PAddr start, u32 size, bool hold) {
++    if (size == 0 || start < FCRAM_PADDR || start >= FCRAM_N3DS_PADDR_END) {
++        return;
++    }
++    const u64 end = std::min<u64>(u64{start} + size, FCRAM_N3DS_PADDR_END);
++    std::scoped_lock lock{impl->gpu_hold_mutex};
++    FastmemBatch batch;
++    for (u64 page = start & ~u64{CITRA_PAGE_MASK}; page < end; page += CITRA_PAGE_SIZE) {
++        const PAddr paddr = static_cast<PAddr>(page);
++        const u32 index = (paddr - FCRAM_PADDR) >> CITRA_PAGE_BITS;
++        std::atomic<u64>& word = g_gpu_held[index >> 6];
++        const u64 bit = u64{1} << (index & 63);
++        const auto it = impl->gpu_holds.find(index);
++        if (hold) {
++            if (it != impl->gpu_holds.end()) {
++                it->second.count++;
++                continue;
++            }
++            Impl::GpuHold held;
++            held.count = 1;
++            // Every view of the page faults or calls out for reads and writes alike (native
++            // execution included: its view of the page is shut before its next stretch).
++            for (VAddr vaddr : PhysicalToVirtualAddressForRasterizer(paddr)) {
++                const std::size_t entry = vaddr >> CITRA_PAGE_BITS;
++                for (auto& table : impl->page_table_list) {
++                    PageType& type = table->attributes[entry];
++                    if (type == PageType::RasterizerCachedMemory) {
++                        held.readable |= table->GetReadPointerArray()[entry] != nullptr;
++                        table->pointers[entry] = nullptr;
++                    } else if (type == PageType::Memory) {
++                        type = PageType::RasterizerCachedMemory;
++                        table->pointers[entry] = nullptr;
++                    }
++                }
++            }
++            impl->gpu_holds.emplace(index, held);
++            word.fetch_or(bit, std::memory_order_release);
++            g_gpu_held_pages.fetch_add(1, std::memory_order_release);
++            continue;
++        }
++        if (it == impl->gpu_holds.end() || --it->second.count != 0) {
++            continue;
++        }
++        const bool readable = it->second.readable;
++        impl->gpu_holds.erase(it);
++        word.fetch_and(~bit, std::memory_order_release);
++        g_gpu_held_pages.fetch_sub(1, std::memory_order_release);
++        // As the renderer's cache has it now: a page it caches stays cached (JIT reads direct
++        // if it said so), any other goes back to plain memory.
++        for (VAddr vaddr : PhysicalToVirtualAddressForRasterizer(paddr)) {
++            const std::size_t entry = vaddr >> CITRA_PAGE_BITS;
++            const bool cached = impl->cache_marker.IsCached(vaddr);
++            for (auto& table : impl->page_table_list) {
++                PageType& type = table->attributes[entry];
++                if (type != PageType::RasterizerCachedMemory) {
++                    continue;
++                }
++                if (cached) {
++                    table->SetReadPointer(
++                        entry, readable
++                                   ? GetPointerForRasterizerCache(vaddr & ~CITRA_PAGE_MASK).GetPtr()
++                                   : nullptr);
++                } else {
++                    type = PageType::Memory;
++                    table->pointers[entry] = GetPointerForRasterizerCache(vaddr & ~CITRA_PAGE_MASK);
++                }
++            }
++        }
++    }
++    // (the first few and then every 1024th: how many, and how often the CPU came too early)
++    if (hold && (++impl->gpu_hold_total <= 8 || (impl->gpu_hold_total & 0x3FF) == 0)) {
++        LOG_INFO(HW_Memory,
++                 "gpu holds: {} so far ({:08X}+{:X}), {} pages held now, {} CPU accesses waited",
++                 impl->gpu_hold_total, start, size, g_gpu_held_pages.load(std::memory_order_relaxed),
++                 g_gpu_held_touches.load(std::memory_order_relaxed));
++    }
++}
++
+ u8 MemorySystem::Read8(const VAddr addr) {
+     return Read<u8>(impl->current_page_table, addr);
+ }
+diff --git a/src/core/memory.h b/src/core/memory.h
+index 7f3d013b91500c0801bbc651f716ce9d8fd0ef35..81a3f2ecaef7fb492b6db67700e2d6220baecaf9 100644
+--- a/src/core/memory.h
++++ b/src/core/memory.h
+@@ -728,6 +728,13 @@ public:
+     /// while no GPU-modified surface data overlaps the page).
+     void RasterizerMarkPageReadable(PAddr paddr, bool readable);
+ 
++    /// GammaOS async GPU (mode 3): the guest has been told a fill, transfer or copy is done that
++    /// the GPU worker has yet to run. While these FCRAM bytes are held (hold true; false ends one
++    /// hold), every CPU access to their pages takes the slow path, whose flush waits for the worker
++    /// first; what the renderer's cache marks there meanwhile is applied when the last hold ends.
++    /// Emulation thread.
++    void RasterizerHoldRegion(PAddr start, u32 size, bool hold);
++
+     /// GammaOS fastmem: the base of a 4 GB host view of `page_table`'s guest address space for
+     /// the JIT (created on first use and kept in sync with the table), or null when guest
+     /// memory cannot be mapped twice.
+diff --git a/src/video_core/gpu.cpp b/src/video_core/gpu.cpp
+index 6e02a9eed204976945afc31b5b5726404fb586a5..3d6c23306f82d856bf4f177b310c0914d6b226ff 100644
+--- a/src/video_core/gpu.cpp
++++ b/src/video_core/gpu.cpp
+@@ -182,6 +182,16 @@ struct GPU::Async {
+     std::unique_ptr<Pica::RegsInternal> shadow_internal;
+     std::atomic<int> pending{0};
+     std::atomic<u64> done{0}; // jobs finished, for the progress wait
++    u64 enqueued = 0;         // jobs queued (under mutex): a job's number, compared with done
++    // Mode 3 (emulation thread): the output of fills, transfers and copies the guest was told
++    // are done while they wait for the worker, held until it ran them (see the queued branch
++    // of Execute).
++    struct Hold {
++        u64 job;
++        PAddr start;
++        u32 size;
++    };
++    std::deque<Hold> holds;
+ 
+     std::mutex interrupt_mutex;
+     std::vector<std::pair<Service::GSP::InterruptId, u64>> interrupts;
+@@ -241,13 +251,16 @@ struct GPU::Async {
+         });
+     }
+ 
+-    void Enqueue(std::function<void()> job) {
++    u64 Enqueue(std::function<void()> job) {
++        u64 number;
+         {
+             std::scoped_lock lock{mutex};
+             jobs.push_back(std::move(job));
+             pending.fetch_add(1, std::memory_order_release);
++            number = ++enqueued;
+         }
+         work_cv.notify_one();
++        return number;
+     }
+ 
+     void WaitIdle() {
+@@ -356,6 +369,7 @@ void GPU::AsyncDrain(void* caller) {
+         }
+     }
+     async->Deliver();
++    ReleaseHolds(true);
+ }
+ 
+ void GPU::AsyncPoll() {
+@@ -363,6 +377,25 @@ void GPU::AsyncPoll() {
+         return;
+     }
+     async->Deliver();
++    ReleaseHolds(false);
++}
++
++void GPU::ReleaseHolds(bool drained) {
++    if (!async || t_gpu_worker || async->holds.empty() || (draw && !drained)) {
++        return;
++    }
++    if (draw) {
++        // (a drain waits for the draw stage only while the walker has work: it may still be
++        // writing what the walker handed it)
++        draw->WaitIdle();
++    }
++    // (jobs end in queue order)
++    const u64 finished = async->done.load(std::memory_order_acquire);
++    while (!async->holds.empty() && async->holds.front().job <= finished) {
++        const Async::Hold hold = async->holds.front();
++        async->holds.pop_front();
++        impl->memory.RasterizerHoldRegion(hold.start, hold.size, false);
++    }
+ }
+ 
+ bool GPU::AsyncWaitProgress() {
+@@ -373,7 +406,9 @@ bool GPU::AsyncWaitProgress() {
+     // is a real idle (the clock may skip ahead); waiting for the worker's current job here
+     // cost Kirby 7 ms a frame (an idle after every SleepThread storm, each up to a list long).
+     if (async->eager) {
+-        return async->Deliver() != 0;
++        const bool delivered = async->Deliver() != 0;
++        ReleaseHolds(false);
++        return delivered;
+     }
+     if (async->pending.load(std::memory_order_acquire) != 0) {
+         if (async->mode >= 2) {
+@@ -1463,9 +1498,68 @@ Result GPU::Execute(const Service::GSP::Command& command) {
+             async->WaitPendingAtMost(flush_lag);
+         }
+         async->Deliver();
++        ReleaseHolds(false);
+         return ResultSuccess;
+     }
+-    if (AsyncQueued() &&
++    // Mode 3 tells the guest a fill, transfer or copy is done when it submits one: whatever the
++    // CPU reads or writes of its output before the worker ran it is read too early or written
++    // over later. Luigi's Mansion (2018) copies from VRAM into its heap at boot and goes on at
++    // once; with a recompiler warmed up ahead the worker, still setting up the host GPU, ran
++    // the copy after the game had used those bytes: null command buffers, a black screen. The
++    // output pages in FCRAM are held until the worker ran the job (an access waits for it);
++    // GPU memory is left alone (the CPU seldom touches it, and every frame copies into it).
++    // sys.gammaos.azahar_nano.gpu_hold=0: no holds, as before.
++    static const bool hold_on = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("sys.gammaos.azahar_nano.gpu_hold", v);
++        return v[0] != '0';
++    }();
++    std::array<std::pair<PAddr, u32>, 2> outputs{};
++    bool run_here = false;
++    if (hold_on && AsyncQueued() && async->eager) {
++        const auto in_fcram = [](PAddr start, u32 size) {
++            return start >= Memory::FCRAM_PADDR && start < Memory::FCRAM_N3DS_PADDR_END &&
++                   size != 0;
++        };
++        if (command.id == CommandId::MemoryFill) {
++            const auto& f = command.memory_fill;
++            const u32 starts[2] = {f.start1, f.start2};
++            const u32 ends[2] = {f.end1, f.end2};
++            for (int i = 0; i < 2; i++) {
++                if (starts[i] == 0) {
++                    continue;
++                }
++                const PAddr start = VirtualToPhysicalAddress(starts[i], 1).value_or(0);
++                if (in_fcram(start, ends[i] - starts[i])) {
++                    outputs[i] = {start, ends[i] - starts[i]};
++                }
++            }
++        } else if (command.id == CommandId::DisplayTransfer ||
++                   command.id == CommandId::TextureCopy) {
++            PAddr start = 0;
++            u32 extent = 0;
++            const u32 out = command.id == CommandId::DisplayTransfer
++                                ? command.display_transfer.out_buffer_address
++                                : command.texture_copy.out_buffer_address;
++            if (CopyOutput(command, start, extent)) {
++                if (in_fcram(start, extent)) {
++                    outputs[0] = {start, extent};
++                }
++            } else {
++                // (its size is unknown here: into FCRAM, it runs here after a wait)
++                const PAddr at = VirtualToPhysicalAddress(out, 1).value_or(0);
++                run_here = in_fcram(at, 1);
++            }
++        }
++        // (a huge one, a clear of most of memory, runs here as well)
++        for (const auto& [start, size] : outputs) {
++            run_here |= size > 8 * 1024 * 1024;
++        }
++        if (run_here) {
++            outputs = {};
++        }
++    }
++    if (AsyncQueued() && !run_here &&
+         (command.id == CommandId::MemoryFill || command.id == CommandId::DisplayTransfer ||
+          command.id == CommandId::TextureCopy ||
+          (command.id == CommandId::RequestDma && async->eager && dma_queued))) {
+@@ -1494,13 +1588,60 @@ Result GPU::Execute(const Service::GSP::Command& command) {
+         if (command.id == CommandId::RequestDma) {
+             process = impl->system.Kernel().GetCurrentProcess();
+         }
+-        async->Enqueue([this, command, process] { (void)ExecuteCommand(command, process); });
++        // (held before the job is queued, so that no access gets in between)
++        for (const auto& [start, size] : outputs) {
++            impl->memory.RasterizerHoldRegion(start, size, true);
++        }
++        const u64 job =
++            async->Enqueue([this, command, process] { (void)ExecuteCommand(command, process); });
++        for (const auto& [start, size] : outputs) {
++            if (size != 0) {
++                async->holds.push_back({job, start, size});
++            }
++        }
+         return ResultSuccess;
+     }
+     AsyncDrain();
+     return ExecuteCommand(command, nullptr);
+ }
+ 
++bool GPU::CopyOutput(const Service::GSP::Command& command, PAddr& start, u32& extent) {
++    start = 0;
++    extent = 0;
++    if (command.id == Service::GSP::CommandId::DisplayTransfer) {
++        const auto& t = command.display_transfer;
++        if ((t.flags & 8) != 0) {
++            return false; // (a copy through the transfer engine: its size is in the registers)
++        }
++        const u32 format = (t.flags >> 12) & 7;
++        if (format > static_cast<u32>(Pica::PixelFormat::RGBA4)) {
++            return false; // (no pixel size: into FCRAM, it runs here after a wait)
++        }
++        start = VirtualToPhysicalAddress(t.out_buffer_address, 1).value_or(0) & ~7u;
++        const u64 bytes = u64{t.out_buffer_size & 0xFFFF} * (t.out_buffer_size >> 16) *
++                          Pica::BytesPerPixel(static_cast<Pica::PixelFormat>(format));
++        extent = static_cast<u32>(std::min<u64>(bytes, 0xFFFFFFFFu));
++        return true;
++    }
++    if (command.id == Service::GSP::CommandId::TextureCopy) {
++        const auto& c = command.texture_copy;
++        if ((c.flags & 8) == 0) {
++            return false; // (without the copy flag the engine does a transfer the fields do not size)
++        }
++        start = VirtualToPhysicalAddress(c.out_buffer_address, 1).value_or(0) & ~7u;
++        extent = c.size;
++        const u64 row = u64{c.out_width_gap & 0xFFFF} * 16;
++        const u64 gap = u64{c.out_width_gap >> 16} * 16;
++        if (row != 0 && gap != 0 && c.size > row) {
++            // (rows with gaps between them; a last row cut short counted whole)
++            extent = static_cast<u32>(std::min<u64>(
++                ((u64{c.size} + row - 1) / row - 1) * (row + gap) + row, 0xFFFFFFFFu));
++        }
++        return true;
++    }
++    return false;
++}
++
+ Result GPU::ExecuteCommand(const Service::GSP::Command& command,
+                          std::shared_ptr<Kernel::Process> dma_process) {
+     using Service::GSP::CommandId;
+diff --git a/src/video_core/gpu.h b/src/video_core/gpu.h
+index 7d8cb844f9538ced931d3f2bddd9719b6b31815a..dfdf5f583b0b945fa524808304ff788436a20126 100644
+--- a/src/video_core/gpu.h
++++ b/src/video_core/gpu.h
+@@ -161,6 +161,12 @@ public:
+ 
+ private:
+     void EagerSignal(Service::GSP::InterruptId id, u32 count = 1);
++    /// The bytes a transfer or texture copy writes (false when the command does not tell them:
++    /// a transfer engine copy sized by registers).
++    bool CopyOutput(const Service::GSP::Command& command, PAddr& start, u32& extent);
++    /// Mode 3: ends the holds on the output of queued jobs the worker has finished (all of them
++    /// after a drain; with a split worker only then).
++    void ReleaseHolds(bool drained);
+     struct CmdListCopy {
+         PAddr addr;
+         u32 size;

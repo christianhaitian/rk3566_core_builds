@@ -1,0 +1,71 @@
+dArkOS: a refresh presents the buffer swapped in at that refresh
+
+With the GPU worker (the asynchronous GPU of patch 049 on), the game's buffer swap is applied
+by GSP at the vertical blank (the PDC interrupts in GPU::VBlankCallback) and was queued for
+the worker, and the present of the same refresh followed on the emulation thread at once,
+reading the framebuffer registers the worker was about to write. Which came first was a matter
+of the worker's wake-up: the present showed either the buffer swapped in at this refresh or
+the one before. Each change of that order is a picture shown for two refreshes and another
+not shown at all.
+
+Measured with the frame skip's trace on the RG52 Mini, Luigi's Mansion 2 (2026-12-20):
+- opening screens, full speed: 298 presents showed the swap of the same refresh, 23 the one
+  before, with a change of order every 0.4 s on average;
+- title screen (a fifth of full speed): 1130 showed the one before, 214 the same refresh;
+  408 changes of order in 28 s.
+With the frame skip leaving out every other frame, a few presents in a row on the wrong side of
+that order showed no new picture for five frames, which its safeguard took for a game whose
+pictures do not arrive and rested for 10 s.
+
+Now:
+- GPU::SetBufferSwap applies the swap on the emulation thread when the worker has nothing
+  queued or running (no order to keep, nothing else touching the registers), which is the case
+  at the vertical blank: the worker is drained at its start. With work queued, or with the draw
+  stage on, the swap is queued as before.
+- GPU::VBlankCallback drains the worker once more right before the present (one atomic load
+  when nothing is queued), so a queued swap is in the registers as well.
+The present, the dead work tracker's look at the screens (067) and the right eye skip see the
+registers of this refresh, as without the worker.
+
+Checked on the console (2026-12-20; RG52 Mini, malisx2, NCE, 60 fps limit; test builds with
+055-070, the frame skip's trace and this patch or not):
+- Luigi's Mansion 2's title screen: all 1425 presents of a run show the buffer swapped in at
+  their refresh. In the opening screens 14 presents still show an older one: the game's own
+  order of swaps there, not the worker's.
+- The frame skip's safeguard no longer trips on that screen (without the patch: "no picture"
+  three times and two rests of 10 s in a run), and the screen runs at 35-37 % of full speed
+  with the frame skip, against 30-35 %.
+- Castlevania: Mirror of Fate, the Luigi's Mansion remake, Super Mario 3D Land, Sonic
+  Generations and Sonic Lost World: 58-60 retro_run calls a second as before; Super Mario 3D
+  Land's state loaded 50 times: no blue frame; a save and a load in play in the remake and in
+  Castlevania: the game goes on.
+
+diff -ruN a/src/video_core/gpu.cpp b/src/video_core/gpu.cpp
+--- a/src/video_core/gpu.cpp	2026-12-20 16:29:10.479800478 +0300
++++ b/src/video_core/gpu.cpp	2026-12-20 16:29:11.683800524 +0300
+@@ -2016,6 +2016,13 @@
+                 async->top_bytes = info.stride * 400; // (the top screen's 400 lines)
+             }
+         }
++        // dArkOS (071): with nothing queued or running on the worker there is no order to keep
++        // and nothing else touches the registers: the swap is applied here, so the present of
++        // this refresh shows it (queued, it raced the present: see VBlankCallback).
++        if (!draw && async->pending.load(std::memory_order_acquire) == 0) {
++            SetBufferSwapNow(screen_id, info, false);
++            return;
++        }
+         async->Enqueue([this, screen_id, info] { SetBufferSwapNow(screen_id, info, false); });
+         return;
+     }
+@@ -2820,6 +2827,11 @@
+ 
+     Dead().OnVBlank(impl->pica.regs.framebuffer_config[0],
+                                   impl->pica.regs.framebuffer_config[1]);
++    // dArkOS (071): a swap GSP queued in the PDC handlers above is applied before the present
++    // reads the framebuffer registers (nothing queued: one atomic load). The present came now
++    // before the worker's swap and now after it, and each change of that order showed one
++    // picture for two refreshes and left one out.
++    AsyncDrain();
+     // Present renderered frame.
+     impl->renderer->SwapBuffers();
+ 

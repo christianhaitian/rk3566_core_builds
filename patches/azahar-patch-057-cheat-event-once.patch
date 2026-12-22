@@ -1,0 +1,36 @@
+From: dArkOS RG52 Mini port
+Subject: The cheat engine keeps one run event in the queue, not one more per state load
+
+On top of 049-052 and 054. CheatEngine::Connect registers "CheatCore::run_event" and
+schedules it; System::serialize calls it after a load, once the event queue is unlocked, and the
+loaded queue already holds the run events of the session that saved the state. Each load added
+one more, and a saved state carries them all on: Super Mario 3D Land's states held 2 (07.11),
+19 (26.11) and 27 (16.12) run events, every one rerunning the cheat list every 50 million ticks
+(with cheats on, each code ran that many times as often; with none, the events only cost their
+own dispatch). Connect now unschedules the type first (UnscheduleEvent removes every queued event
+of that type with user data 0 from every timer's queue). The loaded events carry the registered
+type: an event is read back by name through Timing::RegisterEvent, which returns the one entry
+per name, and the cheat engine schedules with user data 0 (all 27 in the 16.12 state have 0).
+Run events in a timer's thread-safe queue are not removed (UnscheduleEvent leaves that queue
+alone), but the cheat engine never schedules there.
+
+Upstream Azahar master (9103e90, 2026-12-11) still schedules without unscheduling.
+
+Checked on the console (2026-12-19): a state saved after four loads in one session holds one run
+event (the state it was loaded from, 27). GammaOS's azahar-nano took the same fix.
+
+diff -ruN a/src/core/cheats/cheats.cpp b/src/core/cheats/cheats.cpp
+--- a/src/core/cheats/cheats.cpp	2026-12-19 13:17:48.098689623 +0300
++++ b/src/core/cheats/cheats.cpp	2026-12-19 13:17:48.122689623 +0300
+@@ -30,6 +30,11 @@
+     event = system.CoreTiming().RegisterEvent(
+         "CheatCore::run_event",
+         [this](u64 thread_id, s64 cycle_late) { RunCallback(thread_id, cycle_late); });
++    // dArkOS: one run event at a time. A state load connects again after the queue is read back,
++    // and the queue holds the run events of the session that saved it (the loaded ones carry this
++    // very type: an event type is looked up by name); each load added one more (27 in a Super
++    // Mario 3D Land state), every one of them running the cheats.
++    system.CoreTiming().UnscheduleEvent(event, 0);
+     system.CoreTiming().ScheduleEvent(run_interval_ticks, event);
+ }
+ 

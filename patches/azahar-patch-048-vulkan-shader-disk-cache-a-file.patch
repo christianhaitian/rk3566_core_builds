@@ -1,0 +1,78 @@
+dArkOS: Vulkan shader disk cache: a file whose last entry was cut off is trimmed to its whole entries, not thrown away
+
+From GammaOS 1.5.1's azahar-nano 1.0.9 (the GammaOS 1.5.1 source archive), ported onto
+1.13's tree (Azahar 2127.0.1 with azahar-patch-000..035).
+
+diff --git a/src/video_core/renderer_vulkan/vk_shader_disk_cache.cpp b/src/video_core/renderer_vulkan/vk_shader_disk_cache.cpp
+index da7cc48b..fdd45f94 100644
+--- a/src/video_core/renderer_vulkan/vk_shader_disk_cache.cpp
++++ b/src/video_core/renderer_vulkan/vk_shader_disk_cache.cpp
+@@ -555,12 +555,65 @@ size_t ShaderDiskCache::CacheFile::GetTotalEntries() {
+ 
+     CacheEntry::CacheEntryFooter footer{};
+ 
++    // GammaOS: the last 16 bytes also have to be the footer of the entry they end: its size
++    // leads back to a header of that size. (Bytes of a cut-off entry can look like a footer.)
++    const auto ends_in_whole_entry = [&] {
++        if (footer.entry_size < sizeof(CacheEntry::CacheEntryHeader) + sizeof(footer) ||
++            footer.entry_size > file_size) {
++            return false;
++        }
++        CacheEntry::CacheEntryHeader head{};
++        return file.ReadAtArray(&head, 1, file_size - footer.entry_size) == sizeof(head) &&
++               head.Valid() && head.entry_size == footer.entry_size;
++    };
+     if (file.ReadAtArray(&footer, 1, file_size - sizeof(footer)) == sizeof(footer) &&
+-        footer.version == CacheEntry::CacheEntryFooter::ENTRY_VERSION) {
++        footer.version == CacheEntry::CacheEntryFooter::ENTRY_VERSION && ends_in_whole_entry()) {
+         next_entry_id = footer.entry_id + 1;
+     } else {
+-        file_size = 0;
+-        return SIZE_MAX;
++        // GammaOS: the file does not end in a whole entry: the emulator was killed, or the
++        // console lost power, while an entry was being appended. Everything before it is intact.
++        // Walk the entries from the start, cut the file after the last whole one and read it as
++        // usual, in place of throwing the whole cache away (a cold shader cache for the game).
++        size_t whole = 0;
++        size_t entries = 0;
++        CacheEntry::CacheEntryFooter last{};
++        while (whole + sizeof(CacheEntry::CacheEntryHeader) <= file_size) {
++            CacheEntry::CacheEntryHeader head{};
++            if (file.ReadAtArray(&head, 1, whole) != sizeof(head) || !head.Valid() ||
++                whole + head.entry_size > file_size) {
++                break;
++            }
++            CacheEntry::CacheEntryFooter foot{};
++            if (file.ReadAtArray(&foot, 1, whole + head.entry_size - sizeof(foot)) !=
++                    sizeof(foot) ||
++                foot.version != CacheEntry::CacheEntryFooter::ENTRY_VERSION ||
++                foot.entry_size != head.entry_size || foot.entry_id != entries) {
++                break;
++            }
++            last = foot;
++            whole += head.entry_size;
++            entries++;
++        }
++        bool cut = false;
++        if (entries != 0 && whole < file_size) {
++            file.Close();
++            FileUtil::IOFile writable(filepath, "r+b");
++            cut = writable.IsGood() && writable.Resize(whole);
++        }
++        if (!cut) {
++            file_size = 0;
++            return SIZE_MAX;
++        }
++        LOG_WARNING(Render_Vulkan,
++                    "Shader cache {}: the last entry was cut off, kept {} entries ({} of {} bytes)",
++                    filepath, entries, whole, file_size);
++        file = FileUtil::IOFile(filepath, "rb");
++        if (!file.IsGood()) {
++            file_size = 0;
++            return SIZE_MAX;
++        }
++        file_size = whole;
++        next_entry_id = last.entry_id + 1;
+     }
+ 
+     return next_entry_id;

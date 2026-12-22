@@ -16,11 +16,13 @@ on only when it finds a Mali GPU, a check made for Android only.
 
 Rebased onto Azahar 2127.0.1 for dArkOS 1.13 (2026-11-26, a git rebase of the series; conflicts resolved by hand).
 
+Ported to Azahar 2127.1.1 for dArkOS 1.14 (2026-12-17): the same change, only its @@ line numbers moved: CMakeLists.txt gained 6 lines above it (upstream's -fno-gnu-unique for GCC, d4b0870bb).
+
 diff --git a/CMakeLists.txt b/CMakeLists.txt
 index e99de6a8181b39ea54ce4111fcad6a315d617f15..18c98275cce27a798893d4562e6ca76e8695c0f4 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -620,6 +620,11 @@ if (USE_SYSTEM_FAAD)
+@@ -626,6 +626,11 @@ if (USE_SYSTEM_FAAD)
      pkg_check_modules(libfaad_PKGCONFIG IMPORTED_TARGET faad2 REQUIRED)
  endif()
  

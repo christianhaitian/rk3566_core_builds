@@ -1,0 +1,107 @@
+dArkOS: dead work: a CPU read is looked up in a set, not in every operation of two frames
+
+Pica::DeadWork (GammaOS's tracker of GPU work whose result is never displayed, patch 000) is
+told of every CPU access to memory the rasterizer has cached (GPU::CpuAccess, from Memory's
+flush path). For a read, OnCpuRead() asks WrittenRecently(), which walked every operation of
+this frame and of the previous one, and each range they write. A read of memory the GPU wrote
+is itself added to the frame's operations, so the walk grows with the frame's reads.
+
+The tracker learns for 300 frames after a start or a state load; when it learns nothing it
+rests for 3600 frames (no cost) and then learns for 300 again. While it learns, a game that
+reads such memory often pays for the walk on the emulation thread.
+
+The change: what the operations of each of the two frames write is also kept as one interval
+set a frame (current_writes, previous_writes), changed where the lists are, and
+WrittenRecently() asks the two sets. The answer is the same as the walk's.
+
+No state format change (the tracker is not part of a state).
+
+Checked on the console (2026-12-20; RG52 Mini, malisx2, NCE, 60 fps limit, from the owner's
+states; builds with 060 and 066, the stats patch, and this patch or not):
+- perf on the emulation thread without the patch, 1999 Hz for 5 s from 6 s after a state load
+  in the Luigi's Mansion remake: 35 % of the samples in Pica::DeadWork::OnCpuRead; 0.65 %
+  once the tracker rests.
+- The remake, retro_run calls second by second for 170 s after a state load. Without the
+  patch: 39-40 at seconds 5-17, 80-93 and 154-168 (the tracker learning: after the load and
+  after each rest), 56-60 between. With it: 53-60 from the fifth second on, no such phase.
+- Castlevania: Mirror of Fate 59.1, Super Mario 3D Land 60.0, Sonic Generations 60.0, Sonic
+  Lost World 60.1, Luigi's Mansion 2's title screen 18.0: as without the patch. Castlevania's
+  own seconds at 33-40 after a state load are not this (its profile there is as later in
+  play).
+- Three saves and loads in play, in the remake and in Castlevania: the game goes on after
+  each.
+
+diff -ruN a/src/video_core/pica/dead_work.cpp b/src/video_core/pica/dead_work.cpp
+--- a/src/video_core/pica/dead_work.cpp	2026-12-20 11:04:26.143294312 +0300
++++ b/src/video_core/pica/dead_work.cpp	2026-12-20 11:04:26.183294314 +0300
+@@ -254,16 +254,9 @@
+ }
+ 
+ bool DeadWork::WrittenRecently(const Range& r) const {
+-    for (const std::vector<Op>* ops : {&current, &previous}) {
+-        for (const Op& op : *ops) {
+-            for (const auto& w : op.writes) {
+-                if (boost::icl::intersects(w, r)) {
+-                    return true;
+-                }
+-            }
+-        }
+-    }
+-    return false;
++    // (the same answer as a walk over every written range of both frames' operations)
++    return boost::icl::intersects(current_writes, r) ||
++           boost::icl::intersects(previous_writes, r);
+ }
+ 
+ void DeadWork::OnCpuRead(PAddr addr, u32 size) {
+@@ -368,6 +361,9 @@
+         }
+     }
+     current_sigs.push_back(op.signature);
++    for (const auto& w : op.writes) {
++        current_writes += w;
++    }
+     current.push_back(std::move(op));
+     return dead;
+ }
+@@ -481,6 +477,8 @@
+         stale.clear();
+         current.clear();
+         previous.clear();
++        current_writes.clear();
++        previous_writes.clear();
+         current_sigs.clear();
+         frame_has_ops = false;
+         present_tainted = frame_tainted;
+@@ -555,12 +553,15 @@
+             dormant_frames = 0;
+             stale.clear();
+             previous.clear();
++            previous_writes.clear();
+             LOG_INFO(HW_GPU, "dead work: nothing learned in {} frames, resting for {}",
+                      LEARN_FRAMES, DORMANT_FRAMES);
+         }
+     }
+     std::swap(previous, current);
+     current.clear();
++    std::swap(previous_writes, current_writes);
++    current_writes.clear();
+     current_sigs.clear();
+     cursor = 0;
+     diverged = false;
+diff -ruN a/src/video_core/pica/dead_work.h b/src/video_core/pica/dead_work.h
+--- a/src/video_core/pica/dead_work.h	2026-12-20 11:04:26.151294312 +0300
++++ b/src/video_core/pica/dead_work.h	2026-12-20 11:04:26.187294314 +0300
+@@ -87,6 +87,12 @@
+ 
+     std::vector<Op> current;          ///< this frame's operations
+     std::vector<Op> previous;         ///< the previous frame's operations
++    // dArkOS: what the operations of each of the two lists write, as one set each, kept in
++    // step with the lists: WrittenRecently() is asked on every CPU read of cached memory, and
++    // walking both lists there took a third of the emulation thread while the tracker learned
++    // (the Luigi's Mansion remake: 40 fps for the 300 frames after a state load).
++    RangeSet current_writes;
++    RangeSet previous_writes;
+     u32 learn_frames = 0;             ///< frames spent learning since the last success
+     u32 dormant_frames = 0;
+     std::vector<u64> current_sigs;    ///< this frame's signatures

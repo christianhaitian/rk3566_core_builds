@@ -1,0 +1,23 @@
+dArkOS: The blank camera gives a grey picture, not black (Ridge Racer 3D's photo screen)
+
+From GammaOS 1.5.1's azahar-nano 1.0.9 (the GammaOS 1.5.1 source archive), ported onto
+1.13's tree (Azahar 2127.0.1 with azahar-patch-000..035).
+
+diff --git a/src/core/frontend/camera/blank_camera.cpp b/src/core/frontend/camera/blank_camera.cpp
+index facc353b..57307330 100644
+--- a/src/core/frontend/camera/blank_camera.cpp
++++ b/src/core/frontend/camera/blank_camera.cpp
+@@ -25,8 +25,11 @@ void BlankCamera::SetFlip(Service::CAM::Flip) {}
+ void BlankCamera::SetEffect(Service::CAM::Effect) {}
+ 
+ std::vector<u16> BlankCamera::ReceiveFrame() {
+-    // Note: 0x80008000 stands for two black pixels in YUV422
+-    return std::vector<u16>(width * height, output_rgb ? 0 : 0x8000);
++    // GammaOS: the picture is mid grey, not black. Ridge Racer 3D's racer icon photo screen
++    // treats an all black frame as a covered lens and never leaves its information dialog;
++    // a flat grey frame passes and the photo comes out grey.
++    // YUV422: Y 0x80 with U/V 0x80 is grey; RGB565 0x8410 is the same grey.
++    return std::vector<u16>(width * height, output_rgb ? 0x8410 : 0x8080);
+ }
+ 
+ bool BlankCamera::IsPreviewAvailable() {

@@ -1,0 +1,46 @@
+dArkOS: Vulkan: a command buffer the GPU is done with gives its memory back (reset with eReleaseResources)
+
+From GammaOS 1.5.1's azahar-nano 1.0.9 (the GammaOS 1.5.1 source archive), ported onto
+1.13's tree (Azahar 2127.0.1 with azahar-patch-000..035).
+
+diff --git a/src/video_core/renderer_vulkan/vk_resource_pool.cpp b/src/video_core/renderer_vulkan/vk_resource_pool.cpp
+index 4f9244f0..213085f1 100644
+--- a/src/video_core/renderer_vulkan/vk_resource_pool.cpp
++++ b/src/video_core/renderer_vulkan/vk_resource_pool.cpp
+@@ -104,6 +104,24 @@ void CommandPool::Allocate(std::size_t begin, std::size_t end) {
+ 
+ vk::CommandBuffer CommandPool::Commit() {
+     const std::size_t index = CommitResource();
++
++    // GammaOS: the buffers are handed out in turn, so each one kept the memory of its last
++    // recording until its turn came round again, the whole pool's worth at once: 70 to 106 MB
++    // of driver command memory in Luigi's Mansion: Dark Moon on a Mali-G52, on a console with
++    // 1 GB of RAM. A buffer the GPU has finished with is reset once here, which hands its
++    // memory back to the driver.
++    if (holds_memory.size() < cmd_buffers.size()) {
++        holds_memory.resize(cmd_buffers.size(), false);
++    }
++    const u64 gpu_tick = master_semaphore->KnownGpuTick();
++    for (std::size_t i = 0; i < cmd_buffers.size(); ++i) {
++        if (i != index && holds_memory[i] && gpu_tick >= ticks[i]) {
++            cmd_buffers[i].reset(vk::CommandBufferResetFlagBits::eReleaseResources);
++            holds_memory[i] = false;
++        }
++    }
++    holds_memory[index] = true;
++
+     return cmd_buffers[index];
+ }
+ 
+diff --git a/src/video_core/renderer_vulkan/vk_resource_pool.h b/src/video_core/renderer_vulkan/vk_resource_pool.h
+index 9c5b7e8a..8a8e8831 100644
+--- a/src/video_core/renderer_vulkan/vk_resource_pool.h
++++ b/src/video_core/renderer_vulkan/vk_resource_pool.h
+@@ -59,6 +59,7 @@ private:
+     const Instance& instance;
+     vk::UniqueCommandPool cmd_pool;
+     std::vector<vk::CommandBuffer> cmd_buffers;
++    std::vector<bool> holds_memory; ///< GammaOS: recorded since its last reset
+ };
+ 
+ class DescriptorHeap final : public ResourcePool {

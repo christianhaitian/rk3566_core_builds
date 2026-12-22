@@ -1,5 +1,7 @@
 Rebased onto Azahar 2127.0.1 for dArkOS 1.13 (2026-11-26, a git rebase of the series; conflicts resolved by hand).
 
+Ported to Azahar 2127.1.1 for dArkOS 1.14 (2026-12-17): the same change, only its @@ line numbers moved: core_settings.cpp lost 6 lines above it (upstream's Anime4K on Vulkan, 47c17af09).
+
 diff --git a/src/citra_libretro/core_settings.cpp b/src/citra_libretro/core_settings.cpp
 index 7b43e31c338518400afdca29127d16fb3592f947..66dcf21e98e0fc828889a11d38f184bb91b74fa4 100644
 --- a/src/citra_libretro/core_settings.cpp
@@ -13,7 +15,7 @@ index 7b43e31c338518400afdca29127d16fb3592f947..66dcf21e98e0fc828889a11d38f184bb
      },
      {
          config::layout::swap_screen,
-@@ -1048,7 +1048,7 @@ static Settings::StereoRenderOption GetStereoRenderOption(const std::string& nam
+@@ -1042,7 +1042,7 @@ static Settings::StereoRenderOption GetStereoRenderOption(const std::string& nam
  
  static void ParseLayoutOptions(void) {
      Settings::values.layout_option =

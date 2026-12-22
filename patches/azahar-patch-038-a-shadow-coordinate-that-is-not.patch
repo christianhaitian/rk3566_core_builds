@@ -1,0 +1,67 @@
+dArkOS: A shadow coordinate that is not a number lies outside the texture (GLSL and SPIR-V fragment shaders)
+
+From GammaOS 1.5.1's azahar-nano 1.0.9 (the GammaOS 1.5.1 source archive), ported onto
+1.13's tree (Azahar 2127.0.1 with azahar-patch-000..035).
+
+diff --git a/src/video_core/shader/generator/glsl_fs_shader_gen.cpp b/src/video_core/shader/generator/glsl_fs_shader_gen.cpp
+index 0c343aae..3c826c15 100644
+--- a/src/video_core/shader/generator/glsl_fs_shader_gen.cpp
++++ b/src/video_core/shader/generator/glsl_fs_shader_gen.cpp
+@@ -1528,6 +1528,15 @@ vec4 shadowTexture(vec2 uv, float w) {
+     vec2 coord_floor = floor(coord);
+     vec2 f = coord - coord_floor;
+     ivec2 i = ivec2(coord_floor);
++    // GammaOS: a coordinate that is not a number, or is infinite, lies outside the texture like
++    // any other the texture does not cover (the console's own arithmetic has no such values; a
++    // game that sends a shadow projection with nothing in it gets them here). Left alone, the
++    // weights below were not numbers either and the sample came out black: LEGO City
++    // Undercover: The Chase Begins drew its whole scenery black in the opening scenes.
++    if (any(isnan(coord)) || any(isinf(coord))) {
++        f = vec2(0.0);
++        i = ivec2(-2);
++    }
+     vec4 s = vec4(
+         SampleShadow2D(i              , z),
+         SampleShadow2D(i + ivec2(1, 0), z),
+@@ -1556,6 +1565,15 @@ vec4 shadowTexture(vec2 uv, float w) {
+     vec2 coord_floor = floor(coord);
+     vec2 f = coord - coord_floor;
+     ivec2 i = ivec2(coord_floor);
++    // GammaOS: a coordinate that is not a number, or is infinite, lies outside the texture like
++    // any other the texture does not cover (the console's own arithmetic has no such values; a
++    // game that sends a shadow projection with nothing in it gets them here). Left alone, the
++    // weights below were not numbers either and the sample came out black: LEGO City
++    // Undercover: The Chase Begins drew its whole scenery black in the opening scenes.
++    if (any(isnan(coord)) || any(isinf(coord))) {
++        f = vec2(0.0);
++        i = ivec2(-2);
++    }
+     vec4 s = vec4(
+         SampleShadow2D(i              , z),
+         SampleShadow2D(i + ivec2(1, 0), z),
+diff --git a/src/video_core/shader/generator/spv_fs_shader_gen.cpp b/src/video_core/shader/generator/spv_fs_shader_gen.cpp
+index 1d86c3c2..ee8570d2 100644
+--- a/src/video_core/shader/generator/spv_fs_shader_gen.cpp
++++ b/src/video_core/shader/generator/spv_fs_shader_gen.cpp
+@@ -925,8 +925,19 @@ Id FragmentModule::SampleShadow() {
+     const Id coord{OpFma(vec_ids.Get(2), OpConvertSToF(vec_ids.Get(2), px_size), texcoord0,
+                          ConstF32(-0.5f, -0.5f))};
+     const Id coord_floor{OpFloor(vec_ids.Get(2), coord)};
+-    const Id f{OpFSub(vec_ids.Get(2), coord, coord_floor)};
+-    const Id i{OpConvertFToS(ivec_ids.Get(2), coord_floor)};
++    // GammaOS: a coordinate that is not a number, or is infinite, lies outside the texture like
++    // any other the texture does not cover (the console's own arithmetic has no such values; a
++    // game that sends a shadow projection with nothing in it gets them here). Left alone, the
++    // weights below were not numbers either and the sample came out black: LEGO City
++    // Undercover: The Chase Begins drew its whole scenery black in the opening scenes.
++    const Id lost_each{OpLogicalOr(bvec_ids.Get(2), OpIsNan(bvec_ids.Get(2), coord),
++                                   OpIsInf(bvec_ids.Get(2), coord))};
++    const Id lost{OpAny(bool_id, lost_each)};
++    const Id lost_2{OpCompositeConstruct(bvec_ids.Get(2), lost, lost)};
++    const Id f{OpSelect(vec_ids.Get(2), lost_2, ConstF32(0.f, 0.f),
++                        OpFSub(vec_ids.Get(2), coord, coord_floor))};
++    const Id i{OpSelect(ivec_ids.Get(2), lost_2, ConstS32(-2, -2),
++                        OpConvertFToS(ivec_ids.Get(2), coord_floor))};
+ 
+     const auto sample_shadow2D = [&](Id uv) -> Id {
+         const Id true_label{OpLabel()};

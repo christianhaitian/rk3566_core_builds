@@ -1,0 +1,25 @@
+dArkOS: The vertex shader's DPH and DPHI take 1 for the first operand's w without the exact multiply too
+
+From GammaOS 1.5.1's azahar-nano 1.0.9 (the GammaOS 1.5.1 source archive), ported onto
+1.13's tree (Azahar 2127.0.1 with azahar-patch-000..035).
+
+diff --git a/src/video_core/shader/generator/glsl_shader_decompiler.cpp b/src/video_core/shader/generator/glsl_shader_decompiler.cpp
+index 758ea626..c67e3fbd 100644
+--- a/src/video_core/shader/generator/glsl_shader_decompiler.cpp
++++ b/src/video_core/shader/generator/glsl_shader_decompiler.cpp
+@@ -519,6 +519,15 @@ private:
+                                 : std::move(src1);
+ 
+                         dot = fmt::format("dot(sanitize_mul({}, {}), vec4(1.0))", src1_, src2);
++                    } else if (opcode == OpCode::Id::DPH || opcode == OpCode::Id::DPHI) {
++                        // GammaOS: the homogeneous dot product takes 1 for the fourth component of
++                        // its first operand whatever the register holds there, with or without
++                        // the exact multiply (only the exact form above did). A program that
++                        // leaves something else in it got a wrong position: LEGO City
++                        // Undercover: The Chase Begins blends two bones into a register whose
++                        // fourth component it never sets, and its characters in play were a head
++                        // on a spike.
++                        dot = fmt::format("dot(vec4({}.xyz, 1.0), {})", src1, src2);
+                     } else {
+                         dot = fmt::format("dot({}, {})", src1, src2);
+                     }

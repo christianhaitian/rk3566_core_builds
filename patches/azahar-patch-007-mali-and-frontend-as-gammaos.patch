@@ -22,11 +22,13 @@ right eye off, 30 before.
 
 Rebased onto Azahar 2127.0.1 for dArkOS 1.13 (2026-11-26, a git rebase of the series; conflicts resolved by hand).
 
+Ported to Azahar 2127.1.1 for dArkOS 1.14 (2026-12-17): the same change, only its @@ line numbers moved: core_settings.cpp lost 6 lines above it (upstream's Anime4K on Vulkan, 47c17af09).
+
 diff --git a/src/citra_libretro/core_settings.cpp b/src/citra_libretro/core_settings.cpp
 index 1b15ff352ffcbc4376524f3b9e74aa310fa971a9..d031f5081299503e6f3f8d623c3b20d5e19c33da 100644
 --- a/src/citra_libretro/core_settings.cpp
 +++ b/src/citra_libretro/core_settings.cpp
-@@ -1046,6 +1046,17 @@ static void ParseGraphicsOptions(void) {
+@@ -1040,6 +1040,17 @@ static void ParseGraphicsOptions(void) {
          LibRetro::FetchVariable(config::graphics::disable_right_eye_render, config::enabled) ==
          config::enabled;
  

@@ -1,0 +1,204 @@
+dArkOS: the realtime audio does not follow the time RetroArch's audio write waits
+
+Realtime audio (016, on by default here) makes the HLE DSP's tick follow the frame time: a
+frame that took 1.4 times its length is followed by 1.4 times the sound, so a game below full
+speed still gets a frame's worth of sound per frame of real time. The frame time is the wall
+time between two frames' ends, and under RetroArch that includes the time RetroArch's audio
+write waits: with audio sync the sound goes into a buffer of fixed size (the alsathread
+driver's FIFO) and the write waits, inside retro_run, while the buffer is full.
+
+That is a loop. Once the buffer is full, the wait makes the frame longer, the longer frame
+makes more sound, and that sound waits again. The buffer gets full after any stall longer than
+itself (a state load, a pipeline compile): the sound owed for the stall arrives afterwards at up
+to four times the rate (the scale's clamp). The writer is woken once an ALSA period, so the
+game stays at one period a frame, 1024 frames at 44.1 kHz = 23.2 ms = 43 fps, or at two, 21.5
+fps, and leaves only as RetroArch's rate control (0.5%) drains the buffer: seconds, with the CPU
+and the GPU far from busy.
+
+Seen on an RG52 Mini (RetroArch 1.22.2, alsathread, audio_sync, audio_latency 128, malisx2, NCE),
+retro_run calls second by second from a state load on:
+- Super Mario 3D Land: 8 0 0 1 14 21 21 21 22 25 29 31 39 43 43 43 56 60; with realtime audio
+  disabled: 8 0 0 1 22 51 60 59 60;
+- the Luigi's Mansion remake from the owner's state, a 15 s window 25 s after the load, where a
+  pipeline compile stalls it for 120-170 ms: 46.2-54.7 fps (three runs) with plateaus at 43 and
+  at 28-31, against 56.4-56.9 with realtime audio disabled.
+
+The fix: the wait is the frontend saying it has sound enough, not the emulation being slow.
+LibRetro::SubmitAudio measures the time the frontend's audio callback takes; a call of more
+than 0.5 ms (its own work on a DSP frame of 160 samples is far below that) is a wait and is
+summed for the frame. PerfStats::EndSystemFrame keeps a second pair of frame lengths without
+that wait, down to the nominal frame and no further (with audio sync as the only limiter the
+wait is the frame limiter, and the scale must stay 1), and GetStableFrameTimeScale, which only
+the realtime audio reads, takes them. GetLastFrameTimeScale (the motion sensors) keeps the wall
+time. A full buffer now drains by itself: with the wait left out the sound made per frame is a
+nominal frame's, less than the 23.2 ms the frame took.
+
+No header is touched (core.h includes perf_stats.h): the two lengths and the wait's sum live
+in perf_stats.cpp. sys.gammaos.azahar_nano.audio_wait_out=0 (the environment) turns the fix
+off, for A/B tests; a line in the log every 600 frames says in how many the write waited.
+
+Checked on the console (RG52 Mini, malisx2, NCE, 60 fps limit, 2026-12-20; a stats build with
+060 and this, the switch on and off in turn):
+- the Luigi's Mansion remake, the same 15 s: 56.3, 56.7, 56.5 fps with it; 53.4, 49.1, 50.6 with
+  the switch at 0 (the plateaus at 43 and 28-31 again);
+- Super Mario 3D Land from a state load on: 11 0 0 1 23 55 58 58 58 60 with it; 9 0 0 1 12 20 21
+  20 21 22 25 29 31 38 43 43 43 49 55 60 with the switch at 0. In the 15 s window later 60.0 both
+  ways; the write waited in 10 of 600 frames, 13 ms each, and was left out;
+- Castlevania 59.6 with it, 59.4 with the switch at 0 (the write waits in 1-5 frames of 600).
+
+diff -ruN a/src/citra_libretro/environment.cpp b/src/citra_libretro/environment.cpp
+--- a/src/citra_libretro/environment.cpp	2026-12-20 06:07:03.029858964 +0300
++++ b/src/citra_libretro/environment.cpp	2026-12-20 06:07:03.065858964 +0300
+@@ -2,6 +2,7 @@
+ // Licensed under GPLv3 or any later version
+ // Refer to the LICENSE.txt file included.
+ 
++#include <chrono>
+ #include <cstring>
+ 
+ #include "audio_core/audio_types.h"
+@@ -284,8 +285,20 @@
+     info->valid_extensions = "3ds|3dsx|app|axf|bcci|bcxi|cci|cxi|elf|z3dsx|zcci|zcxi";
+ }
+ 
++// dArkOS: how long the frontend kept the emulation thread in its audio callback (RetroArch's
++// audio write waits while its buffer is full). Its own work on the samples, the resampling, is
++// part of the frame; only a wait is reported (core/perf_stats.cpp, AddFrontendAudioWait).
++namespace Core {
++void AddFrontendAudioWait(std::chrono::nanoseconds wait);
++}
++
+ void LibRetro::SubmitAudio(const int16_t* data, size_t frames) {
++    const auto before = std::chrono::steady_clock::now();
+     audio_batch_cb(data, frames);
++    const auto took = std::chrono::steady_clock::now() - before;
++    if (took > std::chrono::microseconds(500)) {
++        Core::AddFrontendAudioWait(std::chrono::duration_cast<std::chrono::nanoseconds>(took));
++    }
+ }
+ 
+ void retro_set_audio_sample(retro_audio_sample_t cb) {
+diff -ruN a/src/core/perf_stats.cpp b/src/core/perf_stats.cpp
+--- a/src/core/perf_stats.cpp	2026-12-20 06:07:03.021858964 +0300
++++ b/src/core/perf_stats.cpp	2026-12-20 06:07:03.061858964 +0300
+@@ -4,6 +4,7 @@
+ 
+ #include <sys/system_properties.h>
+ #include <algorithm>
++#include <atomic>
+ #include <chrono>
+ #include <iterator>
+ #include <mutex>
+@@ -13,6 +14,7 @@
+ #include <fmt/chrono.h>
+ #include <fmt/format.h>
+ #include "common/file_util.h"
++#include "common/logging/log.h"
+ #include "common/settings.h"
+ #include "core/core_timing.h"
+ #include "core/perf_stats.h"
+@@ -29,8 +31,49 @@
+ // booting that we shouldn't account for
+ constexpr std::size_t IgnoreFrames = 5;
+ 
++// dArkOS: the realtime audio and a frontend whose audio write blocks.
++//
++// Realtime audio makes the DSP's tick follow the frame time (GetStableFrameTimeScale): a frame
++// that took 1.4 times its length is followed by 1.4 times the sound. Under RetroArch with audio
++// sync the sound goes into a buffer of fixed size and the write waits while it is full, inside
++// the frame. So once the buffer is full (after any stall longer than the buffer: a state load, a
++// pipeline compile; the sound owed for the stall arrives at up to four times the rate) the wait
++// makes the frame longer, the longer frame makes more sound, and that sound waits again: the
++// game stays at one ALSA period a frame (1024 frames at 44.1 kHz: 43 fps) or two (21.5) for
++// seconds, until RetroArch's rate control has drained the buffer, with nothing saturated.
++//
++// The wait is the frontend saying it has sound enough; it is not the emulation being slow. It is
++// measured around the audio callback and left out of the frame time the realtime audio follows,
++// down to the nominal frame and no further (with audio sync as the only limiter the wait is the
++// frame limiter, and the scale stays 1). sys.gammaos.azahar_nano.audio_wait_out=0 turns it off.
++namespace {
++std::atomic<s64> frontend_audio_wait_ns{0};
++
++struct AudioFrameTime {
++    // Guarded by the PerfStats' mutex (one System in this core).
++    std::chrono::nanoseconds previous{0};
++    std::chrono::nanoseconds previous_previous{0};
++    u32 frames = 0;       // in this stretch of 600
++    u32 waited = 0;       // of them with a wait
++    s64 waited_ns = 0;    // all of it
++} audio_frame_time;
++
++bool AudioWaitOut() {
++    static const bool on = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("sys.gammaos.azahar_nano.audio_wait_out", v);
++        return v[0] != '0';
++    }();
++    return on;
++}
++} // namespace
++
+ namespace Core {
+ 
++void AddFrontendAudioWait(std::chrono::nanoseconds wait) {
++    frontend_audio_wait_ns.fetch_add(wait.count(), std::memory_order_relaxed);
++}
++
+ bool PerfStats::game_frames_updated = true;
+ 
+ // GammaOS: the HLE SVC/IPC/GPU time split costs two clock reads per system call, and on
+@@ -125,6 +168,31 @@
+ 
+     previous_frame_length = frame_end - previous_frame_end;
+     previous_frame_end = frame_end;
++
++    // dArkOS: the same without the frontend's audio wait (see the top of this file).
++    const auto length = duration_cast<std::chrono::nanoseconds>(previous_frame_length);
++    const auto nominal = duration_cast<std::chrono::nanoseconds>(DoubleSecs(FRAME_LENGTH));
++    const std::chrono::nanoseconds wait{
++        frontend_audio_wait_ns.exchange(0, std::memory_order_relaxed)};
++    auto& aft = audio_frame_time;
++    aft.previous_previous = aft.previous;
++    aft.previous =
++        AudioWaitOut() ? std::max(length - wait, std::min(length, nominal)) : length;
++    if (wait.count() > 0) {
++        aft.waited++;
++        aft.waited_ns += wait.count();
++    }
++    if (++aft.frames >= 600) {
++        if (aft.waited) {
++            LOG_INFO(Audio,
++                     "realtime audio: the frontend's audio write waited in {} of 600 frames, "
++                     "{:.1f} ms each; {}",
++                     aft.waited, static_cast<double>(aft.waited_ns) / aft.waited / 1e6,
++                     AudioWaitOut() ? "left out of the frame time" : "counted as frame time");
++        }
++        aft.frames = aft.waited = 0;
++        aft.waited_ns = 0;
++    }
+ }
+ 
+ void PerfStats::EndGameFrame() {
+@@ -231,9 +299,10 @@
+ double PerfStats::GetStableFrameTimeScale() const {
+     std::scoped_lock lock{object_mutex};
+ 
++    // dArkOS: the frame times without the frontend's audio wait.
+     const double stable_previous_frame_length =
+-        (duration_cast<DoubleSecs>(previous_frame_length).count() +
+-         duration_cast<DoubleSecs>(previous_previous_frame_length).count()) /
++        (duration_cast<DoubleSecs>(audio_frame_time.previous).count() +
++         duration_cast<DoubleSecs>(audio_frame_time.previous_previous).count()) /
+         2;
+     return stable_previous_frame_length / FRAME_LENGTH;
+ }
+@@ -263,6 +332,9 @@
+     previous_frame_end = now;
+     previous_frame_length = nominal;
+     previous_previous_frame_length = nominal;
++    audio_frame_time.previous = duration_cast<std::chrono::nanoseconds>(nominal);
++    audio_frame_time.previous_previous = audio_frame_time.previous;
++    frontend_audio_wait_ns.store(0, std::memory_order_relaxed);
+ }
+ 
+ void FrameLimiter::WaitOnce() {

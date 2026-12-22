@@ -1,0 +1,184 @@
+dArkOS: cores that hand work to each other: idle rewind and spin turns
+
+From GammaOS's azahar-nano (core/hle/kernel/thread.cpp, core/core_timing.cpp and .h,
+core/core.cpp; in their 1.0.9 of the GammaOS 1.5.1 sources already, 7f5654a7, but not in this
+tree: its GammaOS parts are an earlier state of theirs), ported to this tree.
+
+The problem: the emulated cores take turns of up to 4.27 ms, where on the console they run side
+by side. What one core's thread waits for from a thread of another core then arrives a turn
+late.
+
+Idle rewind (Thread::ResumeFromWait, Timing::Timer::TakeBackIdle):
+- A thread is woken by a thread of another core while its own core idles. The idle core's
+  clock has already run on to the end of the turn, so the thread would go on from there. Nothing
+  happened on that core since, so its clock is put back to the waker's time; the run loop
+  brings the cores level again as for any core that is behind.
+- GammaOS's comment: measured on Xenoblade Chronicles 3D, whose main thread and a worker on the
+  second core hand a mutex back and forth about ten times a frame; each hand-over cost up to a
+  turn, and one frame in eight came a refresh or more late.
+- sys_gammaos_azahar_nano_idle_rewind=0 (the environment) turns it off. On by default, as
+  theirs.
+
+Spin turns (System::RunLoop):
+- A core runs guest code through its whole turn while another core has a thread to run. For 1
+  ms of emulated time after such a turn, and while two or more cores have a thread, the turns
+  are 0.25 ms (67000 ticks).
+- The mark of a whole turn (GammaLedger::whole_turn_at) is set by native execution only, here
+  as at theirs: with the recompiler nothing changes.
+- sys_gammaos_azahar_nano_spin_turns=0 turns it off. On by default, as theirs.
+
+Log lines (ours, for A/B tests): the state of each switch once; "idle rewind: N wake-ups so
+far, X ms taken back each" every 4096 rewinds (theirs: every 16384); "spin turns: N passes kept
+to 0.25 ms so far" every 16384 short passes.
+
+Not taken from GammaOS here: short_turns (off at theirs: "measured on Xenoblade Chronicles 3D
+it cost six points of speed and won nothing") and the max_slice test switch.
+
+No state format change: the timer's fields are the ones it had.
+
+Checked on the console (2026-12-20; RG52 Mini, malisx2, NCE, 60 fps limit, from the owner's
+states; a build with 060, 061, 062 and 066 and the stats patch):
+- The Luigi's Mansion remake, 15 s from 25 s after the load: 59.7 frames a second with this
+  patch's switches on, 59.8 with both off: no difference in this place. Its log there: "idle
+  rewind: 8192 wake-ups so far, 0.40 ms taken back each".
+- Castlevania: Mirror of Fate 59.4, Super Mario 3D Land 60.0, Sonic Generations 59.8, Sonic
+  Lost World 60.0 with everything on: as without the patch.
+- Three saves and loads in play, in Castlevania and in the remake: the game goes on after
+  each.
+Taken as GammaOS's current code (unchanged at theirs since 1.0.9), on the owner's word.
+
+diff -ruN a/src/core/core.cpp b/src/core/core.cpp
+--- a/src/core/core.cpp	2026-12-19 22:52:17.819602374 +0300
++++ b/src/core/core.cpp	2026-12-19 22:52:17.875602374 +0300
+@@ -14,6 +14,7 @@
+ #include "audio_core/hle/hle.h"
+ #include "audio_core/lle/lle.h"
+ #include "common/arch.h"
++#include "common/gammaos_ledger.h"
+ #include "common/gammaos_tweak.h"
+ #include "common/logging/log.h"
+ #include "common/scope_exit.h"
+@@ -377,6 +378,43 @@
+     // The two loops of a pass with all cores at the same time, one core at a time: advance (fire
+     // the due events, pick the thread, find the slice every core can run) and run.
+     s64 max_slice = Timing::MAX_SLICE_LENGTH;
++    {
++        // From GammaOS (spin turns): a core that runs guest code through its whole turn while
++        // another core has a thread to run: on the console the two run side by side, and what
++        // the one waits for (a result of the other's, as in a job system) arrives within its
++        // spin; here it arrives a turn later. The turns are kept short while that lasts: 0.25
++        // ms, for 1 ms of emulated time after a core last used up its whole turn. That mark
++        // (GammaLedger::whole_turn_at) is set by native execution only, so the recompiler's
++        // turns stay as they are.
++        // sys.gammaos.azahar_nano.spin_turns=0: turns as before.
++        static const bool spin_turns = [] {
++            char v[PROP_VALUE_MAX] = {};
++            __system_property_get("sys.gammaos.azahar_nano.spin_turns", v);
++            const bool on = v[0] != '0';
++            LOG_INFO(Core, "spin turns: {}",
++                     on ? "on" : "off (sys_gammaos_azahar_nano_spin_turns=0)");
++            return on;
++        }();
++        if (spin_turns) {
++            const s64 since =
++                static_cast<s64>(timing->GetGlobalTicks()) - GammaLedger::whole_turn_at;
++            if (since >= 0 && since < 268'000) {
++                u32 with_thread = 0;
++                for (const auto& cpu_core : cpu_cores) {
++                    with_thread +=
++                        kernel->GetThreadManager(cpu_core->GetID()).GetCurrentThread() != nullptr;
++                }
++                if (with_thread >= 2) {
++                    max_slice = std::min<s64>(max_slice, 67'000);
++                    static u64 short_passes = 0;
++                    if ((++short_passes & 0x3FFF) == 0) {
++                        LOG_INFO(Core, "spin turns: {} passes kept to 0.25 ms so far",
++                                 short_passes);
++                    }
++                }
++            }
++        }
++    }
+     bool last_core_skipped = false;
+     const auto visit_advance = [&](const std::shared_ptr<ARM_Interface>& cpu_core) {
+         if (core_is_idle(cpu_core)) {
+diff -ruN a/src/core/core_timing.cpp b/src/core/core_timing.cpp
+--- a/src/core/core_timing.cpp	2026-12-19 22:52:17.823602374 +0300
++++ b/src/core/core_timing.cpp	2026-12-19 22:52:17.879602374 +0300
+@@ -335,6 +335,16 @@
+     downcount = 0;
+ }
+ 
++s64 Timing::Timer::TakeBackIdle(s64 ticks) {
++    const s64 back = std::min<s64>(ticks, static_cast<s64>(idled_cycles));
++    if (back <= 0) {
++        return 0;
++    }
++    idled_cycles -= back;
++    downcount += back;
++    return back;
++}
++
+ s64 Timing::Timer::GetDowncount() const {
+     return downcount;
+ }
+diff -ruN a/src/core/core_timing.h b/src/core/core_timing.h
+--- a/src/core/core_timing.h	2026-12-19 22:52:17.831602374 +0300
++++ b/src/core/core_timing.h	2026-12-19 22:52:17.883602374 +0300
+@@ -197,6 +197,10 @@
+ 
+         void Idle();
+ 
++        /// From GammaOS: takes back up to `ticks` of the time this timer idled over in the turn
++        /// under way (nothing ran and no event fired in it); returns what was taken back.
++        s64 TakeBackIdle(s64 ticks);
++
+         u64 GetTicks() const;
+         u64 GetIdleTicks() const;
+ 
+diff -ruN a/src/core/hle/kernel/thread.cpp b/src/core/hle/kernel/thread.cpp
+--- a/src/core/hle/kernel/thread.cpp	2026-12-19 22:52:17.839602374 +0300
++++ b/src/core/hle/kernel/thread.cpp	2026-12-19 22:52:17.883602374 +0300
+@@ -382,6 +382,42 @@
+ }
+ 
+ void Thread::ResumeFromWait() {
++    // From GammaOS (idle rewind): woken by a thread of another core while this thread's core
++    // idles. That core's clock has already run on to the end of the turn (an idle core idles
++    // the whole turn, up to 4.27 ms), so the thread would go on from there, where on the
++    // console it goes on the moment it is woken. Nothing happened on the idle core since: its
++    // clock is put back to the waker's time, and the cores are brought level again by the run
++    // loop as for any core that is behind. GammaOS measured it on Xenoblade Chronicles 3D,
++    // whose main thread and a worker on the second core hand a mutex back and forth about ten
++    // times a frame: each hand-over cost up to a turn, and one frame in eight came a refresh
++    // or more late.
++    // sys.gammaos.azahar_nano.idle_rewind=0: as before.
++    {
++        static const bool rewind = [] {
++            char v[PROP_VALUE_MAX] = {};
++            __system_property_get("sys.gammaos.azahar_nano.idle_rewind", v);
++            const bool on = v[0] != '0';
++            LOG_INFO(Kernel, "idle rewind: {}",
++                     on ? "on" : "off (sys_gammaos_azahar_nano_idle_rewind=0)");
++            return on;
++        }();
++        auto& kernel = thread_manager.kernel;
++        if (rewind && thread_manager.cpu && thread_manager.GetCurrentThread() == nullptr &&
++            &kernel.GetCurrentThreadManager() != &thread_manager) {
++            auto& idle_timer = thread_manager.cpu->GetTimer();
++            const s64 ahead = static_cast<s64>(idle_timer.GetTicks()) -
++                              static_cast<s64>(kernel.timing.GetTicks());
++            if (ahead > 0) {
++                const s64 back = idle_timer.TakeBackIdle(ahead);
++                static u64 times = 0, ticks = 0;
++                ticks += static_cast<u64>(back);
++                if (back > 0 && (++times & 0xFFF) == 0) {
++                    LOG_INFO(Kernel, "idle rewind: {} wake-ups so far, {:.2f} ms taken back each",
++                             times, static_cast<double>(ticks) / times / 268111.856);
++                }
++            }
++        }
++    }
+     if (gamma_wait_t0.time_since_epoch().count() != 0) {
+         const auto ms = std::chrono::duration<double, std::milli>(
+                             std::chrono::steady_clock::now() - gamma_wait_t0)

@@ -35,6 +35,8 @@ diff -ruN -x .git -x .github -x android -x 'Android.bp*' -x 'Android.mk*' -x '*.
 
 Rebased onto Azahar 2127.0.1 for dArkOS 1.13 (2026-11-26, a git rebase of the series; conflicts resolved by hand).
 
+Ported to Azahar 2127.1.1 for dArkOS 1.14 (2026-12-17): upstream's new right eye disabler (5f885223e: draws skipped in PicaCore, no list skipping) is undone here and 2127.0.1's is back, since GammaOS's code and patches 009, 013, 014 and 020 build on it (with its hack_list.cpp titles, Luigi's Mansion 1 and 2, Rayman Origins, Minecraft; upstream's GPLv3 headers kept); upstream's surface recycling (4a075e420) and Flush on a skipped frame (fd1f96ddd) collided with GammaOS's own recycle window and skip_finish switch, which stay as they were; the sections of settings.h, core.cpp, emu_window.cpp, gl/vk_texture_runtime.h and vk_blit_helper.cpp only moved.
+
 diff --git a/CMakeModules/GenerateSCMRev.cmake b/CMakeModules/GenerateSCMRev.cmake
 index 111696fcd4af404c41499f3c4f66b321df59ba92..f72e1936e1995cd1cf2f20f1a55974734abde64c 100644
 --- a/CMakeModules/GenerateSCMRev.cmake
@@ -1903,8 +1905,50 @@ index 0000000000000000000000000000000000000000..ca0bb4cd0ba221e9ee0627646c4aeccc
 +}
 +
 +} // namespace Common::GammaOS
+diff --git a/src/common/hacks/hack_list.cpp b/src/common/hacks/hack_list.cpp
+index a4f10f693c42c04452ec0a5180041d359d2be894..18663fec7c053a3f9ab0cd187c1a54773df9330a 100644
+--- a/src/common/hacks/hack_list.cpp
++++ b/src/common/hacks/hack_list.cpp
+@@ -9,6 +9,37 @@ namespace Common::Hacks {
+ HackManager hack_manager = {
+     .entries = {
+ 
++        // The following games cannot use the right eye disable hack due to the way they
++        // handle rendering.
++        {HackType::RIGHT_EYE_DISABLE,
++         HackEntry{
++             .mode = HackAllowMode::DISALLOW,
++             // clang-format off
++             .affected_title_ids =
++                 {
++                     // Luigi's Mansion
++                     0x00040000001D1900,
++                     0x00040000001D1A00,
++
++                     // Luigi's Mansion 2
++                     0x0004000000055F00,
++                     0x0004000000076500,
++                     0x0004000000076400,
++                     0x00040000000D0000,
++
++                     // Rayman Origins
++                     0x000400000005A500,
++                     0x0004000000084400,
++                     0x0004000000057600,
++
++                     // Minecraft: New Nintendo 3DS Edition
++                     0x00040000001B8700, // USA
++                     0x000400000017CA00, // EUR
++                     0x000400000017FD00, // JPN
++                 },
++             // clang-format on
++         }},
++
+         // The following games require accurate multiplication to render properly.
+         {HackType::ACCURATE_MULTIPLICATION,
+          HackEntry{
 diff --git a/src/common/settings.h b/src/common/settings.h
-index 1d8e0f3fc259d5b1f0e373e8971f5fd2f25043d3..2e016f6802c3757f4a9f9eb9b59df0b0c5b57329 100644
+index 2e040e4622c65d686aed9522dd96430384c59484..f32be791b256bf028ac0dc65322055e0badf7557 100644
 --- a/src/common/settings.h
 +++ b/src/common/settings.h
 @@ -155,6 +155,17 @@ enum class TextureSampling : u32 {
@@ -2677,7 +2721,7 @@ index bde99567eff795451e4d8115c895d4b4ce9c3e30..de392347ba26f22dcd6ae1b5cb2baa9b
      void ServeBreak(int signal);
  
 diff --git a/src/core/core.cpp b/src/core/core.cpp
-index f55b92a3460cff4bcb260ff73fabbb8f345a9617..e34bcf8cdaa411ad3a1f03546bc72ccf706ecca2 100644
+index 50556077f651197e2e7979c7119c6d0077ebe2c4..54959543c71cba17735b52877b2ba13a6fc3797f 100644
 --- a/src/core/core.cpp
 +++ b/src/core/core.cpp
 @@ -1,3 +1,8 @@
@@ -3998,10 +4042,10 @@ index 7d59d90fbb4442b9a70d92b1c1fb806960ab5a2e..dcbc926c3086e83c4b1f29a353a423f5
          // Encrypted NCCH are not supported
          return Loader::ResultStatus::ErrorEncrypted;
 diff --git a/src/core/frontend/emu_window.cpp b/src/core/frontend/emu_window.cpp
-index c36e2a5ea34942e92b574a31ceb5a5d40ca81096..496b370b8ad8356c2106b4fe8586ee60ddc3604d 100644
+index 52b6c67c33bee2f8d882420c26725d2f415e5117..706f4eae6df9b1b1261b11120defa7512da48de2 100644
 --- a/src/core/frontend/emu_window.cpp
 +++ b/src/core/frontend/emu_window.cpp
-@@ -198,10 +198,21 @@ void EmuWindow::UpdateCurrentFramebufferLayout(u32 width, u32 height, bool is_po
+@@ -205,10 +205,21 @@ void EmuWindow::UpdateCurrentFramebufferLayout(u32 width, u32 height, bool is_po
  
      const Settings::PortraitLayoutOption portrait_layout_option =
          Settings::values.portrait_layout_option.GetValue();
@@ -6081,7 +6125,7 @@ index 0000000000000000000000000000000000000000..1dce851c833cd4d72fc40a1ede00fde2
 +
 +} // namespace VideoCore::GammaSnapshot
 diff --git a/src/video_core/gpu.cpp b/src/video_core/gpu.cpp
-index f415ceceba831fce90af1df0dab892483df84f42..ea3051d7189e3e463e0fa0b0efc02e969392d50c 100644
+index 99bec86cb71e7ab90f17560baed17a7aa9008368..ea3051d7189e3e463e0fa0b0efc02e969392d50c 100644
 --- a/src/video_core/gpu.cpp
 +++ b/src/video_core/gpu.cpp
 @@ -2,7 +2,24 @@
@@ -7521,7 +7565,15 @@ index f415ceceba831fce90af1df0dab892483df84f42..ea3051d7189e3e463e0fa0b0efc02e96
      // The GSP module does not apply a framebuffer outside GPU visible memory. The right address
      // is used only for the top screen in stereoscopic mode and when it is not zero.
      // Otherwise the left address is used for both eyes.
-@@ -341,18 +1691,115 @@ void GPU::SetBufferSwap(u32 screen_id, const Service::GSP::FrameBufferInfo& info
+@@ -324,7 +1674,6 @@ void GPU::SetBufferSwap(u32 screen_id, const Service::GSP::FrameBufferInfo& info
+         } else {
+             framebuffer.address_right2 = phys_address_right;
+         }
+-        right_eye_disabler->OnTopScreenSwap(*phys_address_left, phys_address_right);
+     }
+     if (info.active_fb == 0) {
+         framebuffer.address_left1 = *phys_address_left;
+@@ -342,17 +1691,115 @@ void GPU::SetBufferSwap(u32 screen_id, const Service::GSP::FrameBufferInfo& info
      }
  
      if (screen_id == 0) {
@@ -7531,7 +7583,7 @@ index f415ceceba831fce90af1df0dab892483df84f42..ea3051d7189e3e463e0fa0b0efc02e96
 +            MicroProfileFlip();
 +            impl->system.perf_stats->EndGameFrame();
 +        }
-         right_eye_disabler->ReportEndFrame();
++        right_eye_disabler->ReportEndFrame();
      }
  }
  
@@ -7714,12 +7766,11 @@ index f415ceceba831fce90af1df0dab892483df84f42..ea3051d7189e3e463e0fa0b0efc02e96
  
      // Do not process the list if the memory range is not sane.
      auto& memory = impl->system.Memory();
-@@ -485,9 +1971,15 @@ void GPU::SubmitCmdList(u32 index) {
+@@ -485,8 +1971,15 @@ void GPU::SubmitCmdList(u32 index) {
          return;
      }
  
--    impl->pica.ProcessCmdList(addr, size,
--                              !right_eye_disabler->ShouldAllowCmdQueueTrigger(addr, size));
+-    impl->pica.ProcessCmdList(addr, size);
 +    const u32* words = CopyFor(addr, size); // the copy's length when one applies
 +    const bool allow = right_eye_disabler->ShouldAllowCmdQueueTrigger(addr, size, words);
 +    const u32 raised_before = t_worker_p3d;
@@ -7732,7 +7783,7 @@ index f415ceceba831fce90af1df0dab892483df84f42..ea3051d7189e3e463e0fa0b0efc02e96
  }
  
  void GPU::MemoryFill(u32 index, u32 intr_index) {
-@@ -496,9 +1988,25 @@ void GPU::MemoryFill(u32 index, u32 intr_index) {
+@@ -495,10 +1988,25 @@ void GPU::MemoryFill(u32 index, u32 intr_index) {
      if (!config.trigger) {
          return;
      }
@@ -7753,7 +7804,8 @@ index f415ceceba831fce90af1df0dab892483df84f42..ea3051d7189e3e463e0fa0b0efc02e96
 +}
  
 -    // Perform memory fill.
--    if (!impl->rasterizer->AccelerateFill(config)) {
+-    if (right_eye_disabler->ShouldAllowFill(config.GetStartAddress(), config.GetEndAddress()) &&
+-        !impl->rasterizer->AccelerateFill(config)) {
 +void GPU::ExecuteFill(const Pica::MemoryFillConfig& config, u32 intr_index) {
 +    // Perform memory fill (unless nothing ever reads it, see Pica::DeadWork).
 +    if (!Dead().OnFill(config) && !impl->rasterizer->AccelerateFill(config)) {
@@ -7791,12 +7843,13 @@ index f415ceceba831fce90af1df0dab892483df84f42..ea3051d7189e3e463e0fa0b0efc02e96
      MICROPROFILE_SCOPE(GPU_DisplayTransfer);
  
      // Notify debugger about the display transfer.
-@@ -538,8 +2052,15 @@ void GPU::MemoryTransfer() {
+@@ -538,9 +2052,15 @@ void GPU::MemoryTransfer() {
      }
  
      u64 delay{};
 -    // Perform memory transfer
 -    if (config.is_texture_copy) {
+-        right_eye_disabler->OnTextureCopy(config.GetPhysicalInputAddress());
 +    // Perform memory transfer (unless nothing ever reads it, see Pica::DeadWork).
 +    const bool dead = Dead().OnTransfer(config);
 +    if (dead) {
@@ -7809,7 +7862,22 @@ index f415ceceba831fce90af1df0dab892483df84f42..ea3051d7189e3e463e0fa0b0efc02e96
          if (!impl->rasterizer->AccelerateTextureCopy(config)) {
              impl->sw_blitter->TextureCopy(config);
          }
-@@ -559,23 +2080,27 @@ void GPU::MemoryTransfer() {
+@@ -548,9 +2068,11 @@ void GPU::MemoryTransfer() {
+             DelayGenerator::GetCopyMode(config.IsInputVRAM(), config.IsOutputVRAM()), true,
+             config.texture_copy.size);
+     } else {
+-        right_eye_disabler->OnDisplayTransfer(config);
+-        if (!impl->rasterizer->AccelerateDisplayTransfer(config)) {
+-            impl->sw_blitter->DisplayTransfer(config);
++        if (right_eye_disabler->ShouldAllowDisplayTransfer(config.GetPhysicalInputAddress(),
++                                                           config.input_height)) {
++            if (!impl->rasterizer->AccelerateDisplayTransfer(config)) {
++                impl->sw_blitter->DisplayTransfer(config);
++            }
+         }
+         delay = DelayGenerator::CalculateDelayNanoseconds(
+             DelayGenerator::GetCopyMode(config.IsInputVRAM(), config.IsOutputVRAM()), true,
+@@ -558,23 +2080,27 @@ void GPU::MemoryTransfer() {
      }
  
      // Complete transfer.
@@ -7839,7 +7907,7 @@ index f415ceceba831fce90af1df0dab892483df84f42..ea3051d7189e3e463e0fa0b0efc02e96
      // Reset the renderer (this will destroy OpenGL resources)
      impl->renderer.reset();
  
-@@ -583,6 +2108,9 @@ void GPU::RecreateRenderer(Frontend::EmuWindow& emu_window, Frontend::EmuWindow*
+@@ -582,6 +2108,9 @@ void GPU::RecreateRenderer(Frontend::EmuWindow& emu_window, Frontend::EmuWindow*
      impl->renderer =
          VideoCore::CreateRenderer(emu_window, secondary_window, impl->pica, impl->system);
      impl->rasterizer = impl->renderer->Rasterizer();
@@ -7849,7 +7917,7 @@ index f415ceceba831fce90af1df0dab892483df84f42..ea3051d7189e3e463e0fa0b0efc02e96
  
      // Rebind the rasterizer to the PICA GPU
      impl->pica.BindRasterizer(impl->rasterizer);
-@@ -603,9 +2131,9 @@ void GPU::RecreateRenderer(Frontend::EmuWindow& emu_window, Frontend::EmuWindow*
+@@ -602,9 +2131,9 @@ void GPU::RecreateRenderer(Frontend::EmuWindow& emu_window, Frontend::EmuWindow*
  
      // Also mark shader setups as dirty so uniforms get re-uploaded and
      // stale pointers to the old rasterizer's JIT cache are cleared.
@@ -7861,7 +7929,7 @@ index f415ceceba831fce90af1df0dab892483df84f42..ea3051d7189e3e463e0fa0b0efc02e96
      impl->pica.gs_setup.cached_shader = nullptr;
  
      // Mark all cached LUT/table state in pica as dirty
-@@ -615,6 +2143,7 @@ void GPU::RecreateRenderer(Frontend::EmuWindow& emu_window, Frontend::EmuWindow*
+@@ -614,6 +2143,7 @@ void GPU::RecreateRenderer(Frontend::EmuWindow& emu_window, Frontend::EmuWindow*
  }
  
  void GPU::ReleaseRenderer() {
@@ -7869,18 +7937,18 @@ index f415ceceba831fce90af1df0dab892483df84f42..ea3051d7189e3e463e0fa0b0efc02e96
      // Just reset the renderer to release OpenGL resources
      // Don't null out rasterizer pointer as it will become dangling
      impl->renderer.reset();
-@@ -624,7 +2153,11 @@ void GPU::ReleaseRenderer() {
+@@ -623,9 +2153,10 @@ void GPU::ReleaseRenderer() {
  
  template <class Archive>
  void GPU::serialize(Archive& ar, const u32 file_version) {
 +    AsyncDrain();
      ar & impl->pica;
-+    if (Archive::is_loading::value) {
+     if (Archive::is_loading::value) {
+-        right_eye_disabler->Reset();
 +        SyncShadow();
-+    }
+     }
  }
  
- SERIALIZE_IMPL(GPU)
 diff --git a/src/video_core/gpu.h b/src/video_core/gpu.h
 index a88648f77d5fb8498a77eb8b5476c2dae55bf729..414a79a3deb213cfb5e76756d47898ddbbb67944 100644
 --- a/src/video_core/gpu.h
@@ -8843,7 +8911,7 @@ index 0f38353070df4e87aca734fab1679924340caa78..b74f6d35859cbda9b2b446a5915838e6
      bool CheckClipping() const {
          // Checks if GPUREG_FRAGOP_CLIP or GPUREG_FRAGOP_CLIP_DATAi are dirty
 diff --git a/src/video_core/pica/pica_core.cpp b/src/video_core/pica/pica_core.cpp
-index 6e50e11785138e6529b28930f3f20a84e166bc0b..6060bfc03d5d87e0e4dce82421555777619dc7aa 100644
+index 60d8f4a2a22269e0b28f1a80fe782ee27293ba55..6060bfc03d5d87e0e4dce82421555777619dc7aa 100644
 --- a/src/video_core/pica/pica_core.cpp
 +++ b/src/video_core/pica/pica_core.cpp
 @@ -1,9 +1,14 @@
@@ -8893,25 +8961,25 @@ index 6e50e11785138e6529b28930f3f20a84e166bc0b..6060bfc03d5d87e0e4dce82421555777
  void PicaCore::SetInterruptHandler(Service::GSP::InterruptHandler& signal_interrupt) {
      this->signal_interrupt = signal_interrupt;
  }
-@@ -254,14 +284,15 @@ static constexpr std::array<u32, 16> ExpandBitsToBytes = {
+@@ -254,9 +284,15 @@ static constexpr std::array<u32, 16> ExpandBitsToBytes = {
   * On the other hand, if PICA debugging is enabled we should avoid optimizations
   * that would make debugging more complicated.
   */
--void PicaCore::ProcessCmdList(PAddr list, u32 size, bool ignore_list) [[hot]] {
-+void PicaCore::ProcessCmdList(PAddr list, u32 size, bool ignore_list, const u32* words) [[hot]] {
-     if (ignore_list) {
-         signal_interrupt(Service::GSP::InterruptId::P3D, delay_generator.CalculateAndResetDelay());
-         return;
-     }
- 
+-void PicaCore::ProcessCmdList(PAddr list, u32 size) [[hot]] {
 -    const u8* head = memory.GetPhysicalPointer(list);
++void PicaCore::ProcessCmdList(PAddr list, u32 size, bool ignore_list, const u32* words) [[hot]] {
++    if (ignore_list) {
++        signal_interrupt(Service::GSP::InterruptId::P3D, delay_generator.CalculateAndResetDelay());
++        return;
++    }
++
 +    const u8* head = words ? reinterpret_cast<const u8*>(words) : memory.GetPhysicalPointer(list);
      cmd_list.Reset(list, head, size);
 +    ++cmd_list_serial;
  
      bool stop_requested = false;
      bool skip_fast_path = false;
-@@ -285,6 +316,10 @@ void PicaCore::ProcessCmdList(PAddr list, u32 size, bool ignore_list) [[hot]] {
+@@ -280,6 +316,10 @@ void PicaCore::ProcessCmdList(PAddr list, u32 size) [[hot]] {
              if (!skip_fast_path) {
                  constexpr u32 batch_size = 4;
                  u32 index = cmd_list.current_index;
@@ -8922,7 +8990,7 @@ index 6e50e11785138e6529b28930f3f20a84e166bc0b..6060bfc03d5d87e0e4dce82421555777
                  u32 ids[batch_size], values[batch_size], masks[batch_size];
                  u32 run = 0;
  
-@@ -332,7 +367,9 @@ void PicaCore::ProcessCmdList(PAddr list, u32 size, bool ignore_list) [[hot]] {
+@@ -327,7 +367,9 @@ void PicaCore::ProcessCmdList(PAddr list, u32 size) [[hot]] {
          const CommandHeader header{cmd_list.head[cmd_list.current_index++]};
  
          // Write to the requested PICA register.
@@ -8932,7 +9000,7 @@ index 6e50e11785138e6529b28930f3f20a84e166bc0b..6060bfc03d5d87e0e4dce82421555777
  
          // Write any extra paramters as well.
          const u32 count = header.extra_data_length;
-@@ -408,6 +445,7 @@ void PicaCore::HandleSpecialRegBatch(u32 id, const u32* values, u32 count) {
+@@ -403,6 +445,7 @@ void PicaCore::HandleSpecialRegBatch(u32 id, const u32* values, u32 count) {
              LOG_ERROR(HW_GPU, "Invalid GS program offset {} count {}", offset, count);
          } else {
              gs_setup.UpdateProgramCodeRange(offset, values, count);
@@ -8940,7 +9008,7 @@ index 6e50e11785138e6529b28930f3f20a84e166bc0b..6060bfc03d5d87e0e4dce82421555777
              offset += count;
          }
          break;
-@@ -425,6 +463,7 @@ void PicaCore::HandleSpecialRegBatch(u32 id, const u32* values, u32 count) {
+@@ -420,6 +463,7 @@ void PicaCore::HandleSpecialRegBatch(u32 id, const u32* values, u32 count) {
              LOG_ERROR(HW_GPU, "Invalid GS swizzle pattern offset {} count {}", offset, count);
          } else {
              gs_setup.UpdateSwizzleDataRange(offset, values, count);
@@ -8948,7 +9016,7 @@ index 6e50e11785138e6529b28930f3f20a84e166bc0b..6060bfc03d5d87e0e4dce82421555777
              offset += count;
          }
          break;
-@@ -460,9 +499,11 @@ void PicaCore::HandleSpecialRegBatch(u32 id, const u32* values, u32 count) {
+@@ -455,9 +499,11 @@ void PicaCore::HandleSpecialRegBatch(u32 id, const u32* values, u32 count) {
              LOG_ERROR(HW_GPU, "Invalid VS program offset {} count {}", offset, count);
          } else {
              vs_setup.UpdateProgramCodeRange(offset, values, count);
@@ -8960,7 +9028,7 @@ index 6e50e11785138e6529b28930f3f20a84e166bc0b..6060bfc03d5d87e0e4dce82421555777
              }
              offset += count;
          }
-@@ -481,9 +522,11 @@ void PicaCore::HandleSpecialRegBatch(u32 id, const u32* values, u32 count) {
+@@ -476,9 +522,11 @@ void PicaCore::HandleSpecialRegBatch(u32 id, const u32* values, u32 count) {
              LOG_ERROR(HW_GPU, "Invalid VS swizzle pattern offset {} count {}", offset, count);
          } else {
              vs_setup.UpdateSwizzleDataRange(offset, values, count);
@@ -8972,7 +9040,7 @@ index 6e50e11785138e6529b28930f3f20a84e166bc0b..6060bfc03d5d87e0e4dce82421555777
              }
              offset += count;
          }
-@@ -499,6 +542,32 @@ void PicaCore::HandleSpecialRegBatch(u32 id, const u32* values, u32 count) {
+@@ -494,6 +542,32 @@ void PicaCore::HandleSpecialRegBatch(u32 id, const u32* values, u32 count) {
      case PICA_REG_INDEX(lighting.lut_data[7]): {
          auto& lut_config = regs.internal.lighting.lut_config;
  
@@ -9005,7 +9073,7 @@ index 6e50e11785138e6529b28930f3f20a84e166bc0b..6060bfc03d5d87e0e4dce82421555777
          for (u32 i = 0; i < count; i++) {
              const u32 prev =
                  std::exchange(lighting
-@@ -616,8 +685,40 @@ void PicaCore::HandleSpecialReg(u32 id, u32 value, bool& stop_requested) {
+@@ -611,8 +685,40 @@ void PicaCore::HandleSpecialReg(u32 id, u32 value, bool& stop_requested) {
      case PICA_REG_INDEX(pipeline.command_buffer.trigger[1]): {
          const u32 index = static_cast<u32>(id - PICA_REG_INDEX(pipeline.command_buffer.trigger[0]));
          const PAddr addr = regs.internal.pipeline.command_buffer.GetPhysicalAddress(index);
@@ -9048,20 +9116,22 @@ index 6e50e11785138e6529b28930f3f20a84e166bc0b..6060bfc03d5d87e0e4dce82421555777
          cmd_list.Reset(addr, head, size);
          break;
      }
-@@ -626,7 +727,11 @@ void PicaCore::HandleSpecialReg(u32 id, u32 value, bool& stop_requested) {
+@@ -621,10 +727,11 @@ void PicaCore::HandleSpecialReg(u32 id, u32 value, bool& stop_requested) {
      case PICA_REG_INDEX(pipeline.trigger_draw):
      case PICA_REG_INDEX(pipeline.trigger_draw_indexed): {
          const bool is_indexed = (id == PICA_REG_INDEX(pipeline.trigger_draw_indexed));
--        DrawArrays(is_indexed);
+-        if (track_drawn_targets && TrackRightEyeDraw()) [[unlikely]] {
+-            break;
 +        if (draw_sink) {
 +            draw_sink(is_indexed);
 +        } else {
 +            DrawArrays(is_indexed);
-+        }
+         }
+-        DrawArrays(is_indexed);
          break;
      }
  
-@@ -668,6 +773,7 @@ void PicaCore::HandleSpecialReg(u32 id, u32 value, bool& stop_requested) {
+@@ -666,6 +773,7 @@ void PicaCore::HandleSpecialReg(u32 id, u32 value, bool& stop_requested) {
              LOG_ERROR(HW_GPU, "Invalid GS program offset {}", offset);
          } else {
              gs_setup.UpdateProgramCode(offset, value);
@@ -9069,7 +9139,7 @@ index 6e50e11785138e6529b28930f3f20a84e166bc0b..6060bfc03d5d87e0e4dce82421555777
              offset++;
          }
          break;
-@@ -686,6 +792,7 @@ void PicaCore::HandleSpecialReg(u32 id, u32 value, bool& stop_requested) {
+@@ -684,6 +792,7 @@ void PicaCore::HandleSpecialReg(u32 id, u32 value, bool& stop_requested) {
              LOG_ERROR(HW_GPU, "Invalid GS swizzle pattern offset {}", offset);
          } else {
              gs_setup.UpdateSwizzleData(offset, value);
@@ -9077,7 +9147,7 @@ index 6e50e11785138e6529b28930f3f20a84e166bc0b..6060bfc03d5d87e0e4dce82421555777
              offset++;
          }
          break;
-@@ -748,9 +855,11 @@ void PicaCore::HandleSpecialReg(u32 id, u32 value, bool& stop_requested) {
+@@ -746,9 +855,11 @@ void PicaCore::HandleSpecialReg(u32 id, u32 value, bool& stop_requested) {
              LOG_ERROR(HW_GPU, "Invalid VS program offset {}", offset);
          } else {
              vs_setup.UpdateProgramCode(offset, value);
@@ -9089,7 +9159,7 @@ index 6e50e11785138e6529b28930f3f20a84e166bc0b..6060bfc03d5d87e0e4dce82421555777
              }
              offset++;
          }
-@@ -770,9 +879,11 @@ void PicaCore::HandleSpecialReg(u32 id, u32 value, bool& stop_requested) {
+@@ -768,9 +879,11 @@ void PicaCore::HandleSpecialReg(u32 id, u32 value, bool& stop_requested) {
              LOG_ERROR(HW_GPU, "Invalid VS swizzle pattern offset {}", offset);
          } else {
              vs_setup.UpdateSwizzleData(offset, value);
@@ -9101,7 +9171,7 @@ index 6e50e11785138e6529b28930f3f20a84e166bc0b..6060bfc03d5d87e0e4dce82421555777
              }
              offset++;
          }
-@@ -1003,6 +1114,12 @@ void PicaCore::SubmitImmediate(u32 value) {
+@@ -1001,6 +1114,12 @@ void PicaCore::SubmitImmediate(u32 value) {
      }
  
      // We formed a vertex, flush.
@@ -9114,7 +9184,7 @@ index 6e50e11785138e6529b28930f3f20a84e166bc0b..6060bfc03d5d87e0e4dce82421555777
      DrawImmediate();
  }
  
-@@ -1036,6 +1153,7 @@ void PicaCore::DrawImmediate() {
+@@ -1034,6 +1153,7 @@ void PicaCore::DrawImmediate() {
      geometry_pipeline.SubmitVertex(output);
  
      // Flush the immediate triangle.
@@ -9122,7 +9192,7 @@ index 6e50e11785138e6529b28930f3f20a84e166bc0b..6060bfc03d5d87e0e4dce82421555777
      rasterizer->DrawTriangles();
      immediate.current_attribute = 0;
  
-@@ -1044,9 +1162,267 @@ void PicaCore::DrawImmediate() {
+@@ -1042,9 +1162,267 @@ void PicaCore::DrawImmediate() {
      }
  }
  
@@ -9390,42 +9460,112 @@ index 6e50e11785138e6529b28930f3f20a84e166bc0b..6060bfc03d5d87e0e4dce82421555777
      // Track vertex in the debug recorder.
      if (debug_context) {
          debug_context->OnEvent(DebugContext::Event::IncomingPrimitiveBatch, nullptr);
-@@ -1181,7 +1557,8 @@ void PicaCore::LoadVertices(bool is_indexed) {
+@@ -1179,64 +1557,210 @@ void PicaCore::LoadVertices(bool is_indexed) {
      }
  }
  
--PicaCore::RenderPropertiesGuess PicaCore::GuessCmdRenderProperties(PAddr list, u32 size) {
+-bool PicaCore::TrackRightEyeDraw() {
+-    const auto& framebuffer = regs.internal.framebuffer.framebuffer;
+-    const auto& rasterizer_regs = regs.internal.rasterizer;
+-    const PAddr color_buffer = framebuffer.GetColorBufferPhysicalAddress();
+-    const PAddr depth_buffer = framebuffer.GetDepthBufferPhysicalAddress();
+-    const u32 viewport_height = rasterizer_regs.viewport_size_y.Value();
+-    const s32 viewport_y = rasterizer_regs.viewport_corner.y.Value();
+-    const DrawnTarget& last = drawn_targets[last_drawn_target];
+-    if (color_buffer != last.color_buffer || depth_buffer != last.depth_buffer ||
+-        viewport_height != last.viewport_height || viewport_y != last.viewport_y) [[unlikely]] {
+-        const auto format = framebuffer.color_format.Value();
+-        const u32 bytes_per_pixel =
+-            static_cast<u32>(format) <= static_cast<u32>(FramebufferRegs::ColorFormat::RGBA4)
+-                ? FramebufferRegs::BytesPerColorPixel(format)
+-                : 4;
+-        const u32 stride = framebuffer.GetWidth() * bytes_per_pixel;
+-        last_drawn_target = (last_drawn_target + 1) % drawn_targets.size();
+-        drawn_targets[last_drawn_target] = {
+-            .color_buffer = color_buffer,
+-            .color_buffer_size = stride * framebuffer.GetHeight(),
+-            .stride = stride,
+-            .height = static_cast<s32>(framebuffer.GetHeight()),
+-            .depth_buffer = depth_buffer,
+-            .viewport_height = viewport_height,
+-            .viewport_y = viewport_y,
+-            .viewport_rows = static_cast<s32>(f24::FromRaw(viewport_height).ToFloat32() * 2),
+-        };
+-    }
+-    if (skipped_draws.color_buffer == 0 || color_buffer != skipped_draws.color_buffer ||
+-        viewport_height != skipped_draws.viewport_height ||
+-        (skipped_draws.check_viewport_y && viewport_y != skipped_draws.viewport_y)) {
+-        return false;
 +PicaCore::RenderPropertiesGuess PicaCore::GuessCmdRenderProperties(PAddr list, u32 size,
 +                                                                     const u32* words) {
-     constexpr size_t max_iterations = 0x100;
- 
-     RenderPropertiesGuess find_info{};
-@@ -1190,7 +1567,7 @@ PicaCore::RenderPropertiesGuess PicaCore::GuessCmdRenderProperties(PAddr list, u
-     find_info.paddr = regs.internal.framebuffer.framebuffer.color_buffer_address.Value() * 8;
- 
-     // Initialize command list tracking.
--    const u8* head = memory.GetPhysicalPointer(list);
++    constexpr size_t max_iterations = 0x100;
++
++    RenderPropertiesGuess find_info{};
++
++    find_info.vp_height = regs.internal.rasterizer.viewport_size_y.Value();
++    find_info.paddr = regs.internal.framebuffer.framebuffer.color_buffer_address.Value() * 8;
++
++    // Initialize command list tracking.
 +    const u8* head = words ? reinterpret_cast<const u8*>(words) : memory.GetPhysicalPointer(list);
-     if (head == nullptr) {
-         return find_info;
++    if (head == nullptr) {
++        return find_info;
      }
-@@ -1215,8 +1592,10 @@ PicaCore::RenderPropertiesGuess PicaCore::GuessCmdRenderProperties(PAddr list, u
-             const u32 index =
-                 static_cast<u32>(cmd_id - PICA_REG_INDEX(pipeline.command_buffer.trigger[0]));
-             const PAddr addr = regs.internal.pipeline.command_buffer.GetPhysicalAddress(index);
--            const u32 size = regs.internal.pipeline.command_buffer.GetSize(index);
--            const u8* head = memory.GetPhysicalPointer(addr);
+-    // The draw still takes its time on the emulated GPU.
+-    delay_generator.AddVertices(regs.internal.pipeline.num_vertices,
+-                                regs.internal.pipeline.triangle_topology);
+-    return true;
+-}
++    cmd_list.Reset(list, head, size);
++
++    auto process_write = [this, &find_info](u32 cmd_id, u32 value) {
++        switch (cmd_id) {
++        case PICA_REG_INDEX(rasterizer.viewport_size_y):
++            find_info.vp_height = value;
++            find_info.vp_heigh_found = true;
++            break;
++        case PICA_REG_INDEX(framebuffer.framebuffer.color_buffer_address):
++            find_info.paddr = value * 8;
++            find_info.paddr_found = true;
++            break;
++        case PICA_REG_INDEX(pipeline.trigger_draw):
++        case PICA_REG_INDEX(pipeline.trigger_draw_indexed):
++            find_info.has_draw = true;
++            break;
++        [[unlikely]] case PICA_REG_INDEX(pipeline.command_buffer.trigger[0]):
++        [[unlikely]] case PICA_REG_INDEX(pipeline.command_buffer.trigger[1]): {
++            const u32 index =
++                static_cast<u32>(cmd_id - PICA_REG_INDEX(pipeline.command_buffer.trigger[0]));
++            const PAddr addr = regs.internal.pipeline.command_buffer.GetPhysicalAddress(index);
 +            u32 size = regs.internal.pipeline.command_buffer.GetSize(index);
 +            const u32* copy = chained_copy_lookup ? chained_copy_lookup(addr, size) : nullptr;
 +            const u8* head = copy ? reinterpret_cast<const u8*>(copy)
 +                             : draw_sink ? LiveChainCopy(addr, size) : memory.GetPhysicalPointer(addr);
-             if (head != nullptr) {
-                 cmd_list.Reset(addr, head, size);
-             }
-@@ -1243,6 +1622,26 @@ PicaCore::RenderPropertiesGuess PicaCore::GuessCmdRenderProperties(PAddr list, u
-         if (process_write(header.cmd_id, value))
-             break;
- 
++            if (head != nullptr) {
++                cmd_list.Reset(addr, head, size);
++            }
++            break;
++        }
++        default:
++            break;
++        }
++        return find_info.vp_heigh_found && find_info.paddr_found && find_info.has_draw;
++    };
++
++    size_t iterations = 0;
++    while (cmd_list.current_index < cmd_list.length && iterations < max_iterations) {
++        // Align read pointer to 8 bytes
++        if (cmd_list.current_index % 2 != 0) {
++            cmd_list.current_index++;
++        }
++
++        // Read the header and the value to write.
++        const u32 value = cmd_list.head[cmd_list.current_index++];
++        const CommandHeader header{cmd_list.head[cmd_list.current_index++]};
++
++        // Write to the requested PICA register.
++        if (process_write(header.cmd_id, value))
++            break;
++
 +        // GammaOS: extra words that write none of the registers looked at here (uniform and
 +        // LUT uploads) are skipped in one step. persist.gammaos.azahar_nano.eye_scan_skip=0
 +        // walks them; default Mali only.
@@ -9445,14 +9585,34 @@ index 6e50e11785138e6529b28930f3f20a84e166bc0b..6060bfc03d5d87e0e4dce82421555777
 +                continue;
 +            }
 +        }
+ 
+-void PicaCore::SetTrackDrawnTargets(bool enable) {
+-    track_drawn_targets = enable;
+-    if (!enable) {
+-        skipped_draws = {};
+-        drawn_targets = {};
+-        last_drawn_target = 0;
++        // Write any extra paramters as well.
++        for (u32 i = 0; i < header.extra_data_length; ++i) {
++            const u32 cmd = header.cmd_id + (header.group_commands ? i + 1 : 0);
++            const u32 extra_value = cmd_list.head[cmd_list.current_index++];
++            if (process_write(cmd, extra_value))
++                break;
++        }
 +
-         // Write any extra paramters as well.
-         for (u32 i = 0; i < header.extra_data_length; ++i) {
-             const u32 cmd = header.cmd_id + (header.group_commands ? i + 1 : 0);
-@@ -1257,6 +1656,113 @@ PicaCore::RenderPropertiesGuess PicaCore::GuessCmdRenderProperties(PAddr list, u
-     return find_info;
++        iterations++;
+     }
++
++    return find_info;
  }
  
+-std::optional<PicaCore::DrawnTarget> PicaCore::FindDrawnTarget(PAddr address) const {
+-    for (u32 i = 0; i < drawn_targets.size(); i++) {
+-        const DrawnTarget& target =
+-            drawn_targets[(last_drawn_target + drawn_targets.size() - i) % drawn_targets.size()];
+-        if (target.color_buffer != 0 && target.stride != 0 && address >= target.color_buffer &&
+-            address < target.color_buffer + target.color_buffer_size) {
+-            return target;
 +bool PicaCore::CmdListOnlyUsesViewportHeight(PAddr list, u32 size, u32 vp_height) {
 +    const u32* head = reinterpret_cast<const u32*>(memory.GetPhysicalPointer(list));
 +    u32 length = size / sizeof(u32);
@@ -9552,25 +9712,26 @@ index 6e50e11785138e6529b28930f3f20a84e166bc0b..6060bfc03d5d87e0e4dce82421555777
 +                index = 0;
 +                break;
 +            }
-+        }
-+    }
+         }
+     }
+-    return std::nullopt;
 +    // A list without draws only sets state (framebuffer size, flushes) for later lists:
 +    // blocking it would leave that state wrong, so it is never a right eye pass.
 +    result = draws > 0;
 +    return result;
-+}
-+
+ }
+ 
  template <class Archive>
- void PicaCore::CommandList::serialize(Archive& ar, const u32 file_version) {
-     ar & addr;
 diff --git a/src/video_core/pica/pica_core.h b/src/video_core/pica/pica_core.h
-index a3c9cb14d4a41696d542c027b5cab8c880d31069..3cc96045f6e664720c7c6b2ce6a652ff356ef620 100644
+index 6f564c77d943b2ebdc9b0c5aab2f154efbf5421f..3cc96045f6e664720c7c6b2ce6a652ff356ef620 100644
 --- a/src/video_core/pica/pica_core.h
 +++ b/src/video_core/pica/pica_core.h
-@@ -4,8 +4,10 @@
+@@ -4,10 +4,10 @@
  
  #pragma once
  
+-#include <array>
+-#include <optional>
 +#include <functional>
  #include "common/common_types.h"
  #include "core/hle/service/gsp/gsp_interrupt.h"
@@ -9578,10 +9739,24 @@ index a3c9cb14d4a41696d542c027b5cab8c880d31069..3cc96045f6e664720c7c6b2ce6a652ff
  #include "video_core/pica/dirty_regs.h"
  #include "video_core/pica/geometry_pipeline.h"
  #include "video_core/pica/packed_attribute.h"
-@@ -116,9 +118,67 @@ public:
+@@ -118,38 +118,67 @@ public:
  
      void BindRasterizer(VideoCore::RasterizerInterface* rasterizer);
  
+-    void SetInterruptHandler(Service::GSP::InterruptHandler& signal_interrupt);
+-
+-    void ProcessCmdList(PAddr list, u32 size);
+-
+-    /// Draws to a render target that are not carried out (VideoCore::RightEyeDisabler).
+-    struct SkippedDraws {
+-        PAddr color_buffer{};
+-        u32 viewport_height{};
+-        bool check_viewport_y{};
+-        s32 viewport_y{};
+-    };
+-
+-    void SetSkippedDraws(const SkippedDraws& draws) {
+-        skipped_draws = draws;
 +    /// GammaOS GPU worker split: when set, a draw trigger goes to the sink instead of drawing
 +    /// here (the GPU mirrors this core's state into the draw stage's core and draws there).
 +    void SetDrawSink(std::function<void(bool)> sink) {
@@ -9628,15 +9803,28 @@ index a3c9cb14d4a41696d542c027b5cab8c880d31069..3cc96045f6e664720c7c6b2ce6a652ff
 +        twin_skip_pending = false;
 +        twin_probe_misses = 0;
 +        twin_expect_color = twin_expect_depth = 0;
-+    }
-+
-     void SetInterruptHandler(Service::GSP::InterruptHandler& signal_interrupt);
+     }
  
--    void ProcessCmdList(PAddr list, u32 size, bool ignore_list);
+-    /// A render target used by recent draws (VideoCore::RightEyeDisabler).
+-    struct DrawnTarget {
+-        PAddr color_buffer{};
+-        u32 color_buffer_size{};
+-        u32 stride{};
+-        s32 height{};
+-        PAddr depth_buffer{};
+-        u32 viewport_height{};
+-        s32 viewport_y{};
+-        s32 viewport_rows{};
+-    };
++    void SetInterruptHandler(Service::GSP::InterruptHandler& signal_interrupt);
+ 
+-    /// Draws are only tracked and skipped while enabled.
+-    void SetTrackDrawnTargets(bool enable);
 +    /// GammaOS: words, when given, is a copy of the list made when the guest submitted it
 +    /// (the async GPU worker may run it after the guest reused the memory).
 +    void ProcessCmdList(PAddr list, u32 size, bool ignore_list, const u32* words = nullptr);
-+
+ 
+-    std::optional<DrawnTarget> FindDrawnTarget(PAddr address) const;
 +    /// GammaOS async GPU: a list that starts another list (command buffer trigger inside a
 +    /// list) asks here for a copy of that list made at submit time; size is set to the copied
 +    /// length when one is returned.
@@ -9647,12 +9835,14 @@ index a3c9cb14d4a41696d542c027b5cab8c880d31069..3cc96045f6e664720c7c6b2ce6a652ff
  
  private:
      void InitializeRegs();
-@@ -140,6 +200,13 @@ private:
+@@ -171,9 +200,13 @@ private:
      void DrawImmediate();
  
      void DrawArrays(bool is_indexed);
 +    void DrawArraysInternal(bool is_indexed);
-+
+ 
+-    /// Remembers the render target of a draw and returns whether the draw is skipped.
+-    bool TrackRightEyeDraw();
 +    /// GammaOS stereo twins: scans the command list from the current position to the next
 +    /// draw. True when that draw differs from the current one only in its colour and depth
 +    /// buffer addresses (returned): every other register write keeps its value and every
@@ -9661,11 +9851,31 @@ index a3c9cb14d4a41696d542c027b5cab8c880d31069..3cc96045f6e664720c7c6b2ce6a652ff
  
      void LoadVertices(bool is_indexed);
  
-@@ -402,7 +469,21 @@ public:
-         bool has_draw = false;
-     };
+@@ -402,10 +435,6 @@ public:
+     ImmediateModeState immediate{};
  
--    RenderPropertiesGuess GuessCmdRenderProperties(PAddr list, u32 size);
+     DelayGenerator delay_generator{};
+-    bool track_drawn_targets = false;
+-    SkippedDraws skipped_draws{};
+-    std::array<DrawnTarget, 8> drawn_targets{};
+-    u32 last_drawn_target = 0;
+ 
+ private:
+     friend class boost::serialization::access;
+@@ -430,6 +459,32 @@ private:
+         }
+     }
+ 
++public:
++    struct RenderPropertiesGuess {
++        u32 vp_height;
++        PAddr paddr;
++        bool vp_heigh_found = false;
++        bool paddr_found = false;
++        // Whether the scanned list issues any geometry.
++        bool has_draw = false;
++    };
++
 +    /// GammaOS: words is the submit-time copy of the list when the async GPU worker runs it.
 +    RenderPropertiesGuess GuessCmdRenderProperties(PAddr list, u32 size,
 +                                                   const u32* words = nullptr);
@@ -9681,10 +9891,11 @@ index a3c9cb14d4a41696d542c027b5cab8c880d31069..3cc96045f6e664720c7c6b2ce6a652ff
 +    u64 CmdListSerial() const {
 +        return cmd_list_serial;
 +    }
- 
++
  private:
      Memory::MemorySystem& memory;
-@@ -412,7 +493,24 @@ private:
+     VideoCore::RasterizerInterface* rasterizer;
+@@ -438,7 +493,24 @@ private:
      GeometryPipeline geometry_pipeline;
      PrimitiveAssembler primitive_assembler;
      CommandList cmd_list;
@@ -9910,7 +10121,7 @@ index 2497643f61b504917f1712cafcc8131467558fb6..24ebb18084cc753a18bd7967fb2d78ca
  };
  
 diff --git a/src/video_core/rasterizer_cache/rasterizer_cache.h b/src/video_core/rasterizer_cache/rasterizer_cache.h
-index 7313f0d4819e36e7feecbd8479c6ef404d036887..d1e6f4486b88d87d016b2cf91c03076fb5d9a211 100644
+index 2e2567476485a2d4f3ed6fcc5b1eab02daac2acf..d1e6f4486b88d87d016b2cf91c03076fb5d9a211 100644
 --- a/src/video_core/rasterizer_cache/rasterizer_cache.h
 +++ b/src/video_core/rasterizer_cache/rasterizer_cache.h
 @@ -5,6 +5,8 @@
@@ -9930,18 +10141,23 @@ index 7313f0d4819e36e7feecbd8479c6ef404d036887..d1e6f4486b88d87d016b2cf91c03076f
  #include "video_core/custom_textures/custom_tex_manager.h"
  #include "video_core/pica/regs_external.h"
  #include "video_core/pica/regs_internal.h"
-@@ -129,19 +132,42 @@ void RasterizerCache<T>::TickFrame() {
-     }
+@@ -130,31 +133,43 @@ void RasterizerCache<T>::TickFrame() {
  }
  
-+template <class T>
+ template <class T>
+-void RasterizerCache<T>::SentenceSurface(SurfaceId surface_id) {
+-    sentenced.push_back({
+-        .surface_id = surface_id,
+-        .resource_tick = runtime.GetResourceTick(),
+-        .frame = renderer.GetCurrentFrame(),
+-    });
 +bool RasterizerCache<T>::TickFrameNeedsIdleWorker() const {
 +    return filter != Settings::values.texture_filter.GetValue() ||
 +           resolution_scale_factor != renderer.GetResolutionScaleFactor() ||
 +           use_custom_textures != Settings::values.custom_textures.GetValue() ||
 +           use_custom_textures;
-+}
-+
+ }
+ 
  template <class T>
  void RasterizerCache<T>::RunGarbageCollector() {
 +    // GammaOS: games re-create their render targets every frame (a memory fill
@@ -9955,30 +10171,45 @@ index 7313f0d4819e36e7feecbd8479c6ef404d036887..d1e6f4486b88d87d016b2cf91c03076f
 +    // surfaces now stay recyclable for a few collector frames before deletion.
 +    constexpr u64 RecycleWindowFrames = 8;
      const u64 resource_free_tick = runtime.GetResourceFreeTick();
+-    const u64 current_frame = renderer.GetCurrentFrame();
 +    ++gc_frame;
      for (auto it = sentenced.begin(); it != sentenced.end();) {
--        const auto [surface_id, resource_last_used_tick] = *it;
          // Tick-values less than or equal to the current resource-tick are possibly still in-use.
 -        // Tick-values larger than the current resource-tick are not being utilized anymore and can
 -        // be safely deleted.
--        if (resource_free_tick <= resource_last_used_tick) {
--            // Resource is still in-use, skip deletion
+-        const bool in_use = resource_free_tick <= it->resource_tick;
+-        // Keep recently sentenced surfaces for a few frames.
+-        const bool recyclable = current_frame < it->frame + RECYCLE_FRAMES;
+-        if (in_use || recyclable) {
 +        if (resource_free_tick <= it->second) {
-             it++;
-             continue;
-         }
++            it++;
++            continue;
++        }
 +        if (it->idle_since == 0) {
 +            it->idle_since = gc_frame;
 +        }
 +        if (gc_frame - it->idle_since < RecycleWindowFrames) {
-+            it++;
-+            continue;
-+        }
+             it++;
+             continue;
+         }
+-        RemoveFramebuffers(it->surface_id);
+-        slot_surfaces.erase(it->surface_id);
 +        const SurfaceId surface_id = it->first;
-         RemoveFramebuffers(surface_id);
-         slot_surfaces.erase(surface_id);
++        RemoveFramebuffers(surface_id);
++        slot_surfaces.erase(surface_id);
          it = sentenced.erase(it);
-@@ -184,41 +210,64 @@ void RasterizerCache<T>::RemoveTextureCubeFace(SurfaceId surface_id) {
+     }
+ }
+@@ -187,7 +202,7 @@ void RasterizerCache<T>::RemoveTextureCubeFace(SurfaceId surface_id) {
+         }
+         if (std::none_of(cube.face_ids.begin(), cube.face_ids.end(),
+                          [](SurfaceId id) { return id; })) {
+-            SentenceSurface(cube.surface_id);
++            sentenced.emplace_back(cube.surface_id, runtime.GetResourceTick());
+             it = texture_cube_cache.erase(it);
+         } else {
+             it++;
+@@ -195,41 +210,64 @@ void RasterizerCache<T>::RemoveTextureCubeFace(SurfaceId surface_id) {
      }
  }
  
@@ -10048,7 +10279,7 @@ index 7313f0d4819e36e7feecbd8479c6ef404d036887..d1e6f4486b88d87d016b2cf91c03076f
      }
  
      SurfaceParams src_params;
-@@ -230,8 +279,12 @@ bool RasterizerCache<T>::AccelerateTextureCopy(const Pica::DisplayTransferConfig
+@@ -241,8 +279,12 @@ bool RasterizerCache<T>::AccelerateTextureCopy(const Pica::DisplayTransferConfig
      src_params.end = src_params.addr + src_params.size;
  
      const auto [src_surface_id, src_rect] = GetTexCopySurface(src_params);
@@ -10062,7 +10293,7 @@ index 7313f0d4819e36e7feecbd8479c6ef404d036887..d1e6f4486b88d87d016b2cf91c03076f
      }
  
      const SurfaceParams src_info = slot_surfaces[src_surface_id];
-@@ -239,7 +292,7 @@ bool RasterizerCache<T>::AccelerateTextureCopy(const Pica::DisplayTransferConfig
+@@ -250,7 +292,7 @@ bool RasterizerCache<T>::AccelerateTextureCopy(const Pica::DisplayTransferConfig
          (output_width != src_info.BytesInPixels(src_rect.GetWidth() / src_info.res_scale) *
                               (src_info.is_tiled ? 8 : 1) ||
           output_gap % src_info.BytesInPixels(src_info.is_tiled ? 64 : 1) != 0)) {
@@ -10071,7 +10302,7 @@ index 7313f0d4819e36e7feecbd8479c6ef404d036887..d1e6f4486b88d87d016b2cf91c03076f
      }
  
      SurfaceParams dst_params = src_info;
-@@ -256,7 +309,7 @@ bool RasterizerCache<T>::AccelerateTextureCopy(const Pica::DisplayTransferConfig
+@@ -267,7 +309,7 @@ bool RasterizerCache<T>::AccelerateTextureCopy(const Pica::DisplayTransferConfig
      const auto [dst_surface_id, dst_rect] =
          GetSurfaceSubRect(dst_params, ScaleMatch::Upscale, load_gap);
      if (!dst_surface_id) {
@@ -10080,7 +10311,7 @@ index 7313f0d4819e36e7feecbd8479c6ef404d036887..d1e6f4486b88d87d016b2cf91c03076f
      }
  
      Surface& src_surface = slot_surfaces[src_surface_id];
-@@ -264,7 +317,7 @@ bool RasterizerCache<T>::AccelerateTextureCopy(const Pica::DisplayTransferConfig
+@@ -275,7 +317,7 @@ bool RasterizerCache<T>::AccelerateTextureCopy(const Pica::DisplayTransferConfig
  
      if (dst_surface.type == SurfaceType::Texture ||
          !CheckFormatsBlittable(src_surface.pixel_format, dst_surface.pixel_format)) {
@@ -10089,7 +10320,7 @@ index 7313f0d4819e36e7feecbd8479c6ef404d036887..d1e6f4486b88d87d016b2cf91c03076f
      }
  
      if (src_rect.GetWidth() != dst_rect.GetWidth()) {
-@@ -272,7 +325,7 @@ bool RasterizerCache<T>::AccelerateTextureCopy(const Pica::DisplayTransferConfig
+@@ -283,7 +325,7 @@ bool RasterizerCache<T>::AccelerateTextureCopy(const Pica::DisplayTransferConfig
              HW_GPU,
              "Surface source and destination width mismatch, skipping... src_width={}, dst_width={}",
              src_rect.GetWidth(), dst_rect.GetHeight());
@@ -10098,7 +10329,7 @@ index 7313f0d4819e36e7feecbd8479c6ef404d036887..d1e6f4486b88d87d016b2cf91c03076f
      }
  
      const TextureCopy texture_copy = {
-@@ -288,10 +341,98 @@ bool RasterizerCache<T>::AccelerateTextureCopy(const Pica::DisplayTransferConfig
+@@ -299,10 +341,98 @@ bool RasterizerCache<T>::AccelerateTextureCopy(const Pica::DisplayTransferConfig
      return true;
  }
  
@@ -10197,7 +10428,7 @@ index 7313f0d4819e36e7feecbd8479c6ef404d036887..d1e6f4486b88d87d016b2cf91c03076f
  
      SurfaceParams src_params;
      src_params.addr = config.GetPhysicalInputAddress();
-@@ -356,6 +497,27 @@ bool RasterizerCache<T>::AccelerateDisplayTransfer(const Pica::DisplayTransferCo
+@@ -367,6 +497,27 @@ bool RasterizerCache<T>::AccelerateDisplayTransfer(const Pica::DisplayTransferCo
      };
      runtime.BlitTextures(src_surface, dst_surface, texture_blit);
  
@@ -10225,7 +10456,7 @@ index 7313f0d4819e36e7feecbd8479c6ef404d036887..d1e6f4486b88d87d016b2cf91c03076f
      InvalidateRegion(dst_params.addr, dst_params.size, dst_surface_id);
      return true;
  }
-@@ -384,11 +546,181 @@ bool RasterizerCache<T>::AccelerateFill(const Pica::MemoryFillConfig& config) {
+@@ -395,11 +546,181 @@ bool RasterizerCache<T>::AccelerateFill(const Pica::MemoryFillConfig& config) {
          fill_surface.fill_size = 2;
      }
  
@@ -10407,7 +10638,7 @@ index 7313f0d4819e36e7feecbd8479c6ef404d036887..d1e6f4486b88d87d016b2cf91c03076f
  template <class T>
  typename T::Surface& RasterizerCache<T>::GetSurface(SurfaceId surface_id) {
      return slot_surfaces[surface_id];
-@@ -411,6 +743,10 @@ typename T::Sampler& RasterizerCache<T>::GetSampler(
+@@ -422,6 +743,10 @@ typename T::Sampler& RasterizerCache<T>::GetSampler(
          case Settings::TextureSampling::NearestNeighbor:
              return TextureFilter::Nearest;
          case Settings::TextureSampling::Linear:
@@ -10418,7 +10649,7 @@ index 7313f0d4819e36e7feecbd8479c6ef404d036887..d1e6f4486b88d87d016b2cf91c03076f
              return TextureFilter::Linear;
          default:
              return filter;
-@@ -568,9 +904,29 @@ typename T::Surface& RasterizerCache<T>::GetTextureSurface(
+@@ -579,9 +904,29 @@ typename T::Surface& RasterizerCache<T>::GetTextureSurface(
      return slot_surfaces[surface_id];
  }
  
@@ -10448,7 +10679,16 @@ index 7313f0d4819e36e7feecbd8479c6ef404d036887..d1e6f4486b88d87d016b2cf91c03076f
      if (info.physical_address == 0) [[unlikely]] {
          // Can occur when texture addr is null or its memory is unmapped/invalid
          // HACK: In this case, the correct behaviour for the PICA is to use the last
-@@ -721,6 +1077,15 @@ template <class T>
+@@ -623,7 +968,7 @@ SurfaceId RasterizerCache<T>::GetTextureSurface(const Pica::Texture::TextureInfo
+         SurfaceId tmp_surface_id = CreateSurface(params, initial_flags);
+         Surface& src_surface = slot_surfaces[src_surface_id];
+         Surface& tmp_surface = slot_surfaces[tmp_surface_id];
+-        SentenceSurface(tmp_surface_id);
++        sentenced.emplace_back(tmp_surface_id, runtime.GetResourceTick());
+ 
+         const TextureBlit blit = {
+             .src_level = src_surface.LevelOf(params.addr),
+@@ -732,6 +1077,15 @@ template <class T>
  FramebufferHelper<T> RasterizerCache<T>::GetFramebufferSurfaces(bool using_color_fb,
                                                                  bool using_depth_fb) {
      const auto& config = regs.framebuffer.framebuffer;
@@ -10464,7 +10704,7 @@ index 7313f0d4819e36e7feecbd8479c6ef404d036887..d1e6f4486b88d87d016b2cf91c03076f
  
      const s32 framebuffer_width = config.GetWidth();
      const s32 framebuffer_height = config.GetHeight();
-@@ -732,6 +1097,16 @@ FramebufferHelper<T> RasterizerCache<T>::GetFramebufferSurfaces(bool using_color
+@@ -743,6 +1097,16 @@ FramebufferHelper<T> RasterizerCache<T>::GetFramebufferSurfaces(bool using_color
          static_cast<u32>(std::clamp(viewport_rect.bottom, 0, framebuffer_height)),
      };
  
@@ -10481,7 +10721,7 @@ index 7313f0d4819e36e7feecbd8479c6ef404d036887..d1e6f4486b88d87d016b2cf91c03076f
      SurfaceParams color_params;
      color_params.is_tiled = true;
      color_params.res_scale = resolution_scale_factor;
-@@ -796,12 +1171,18 @@ FramebufferHelper<T> RasterizerCache<T>::GetFramebufferSurfaces(bool using_color
+@@ -807,12 +1171,18 @@ FramebufferHelper<T> RasterizerCache<T>::GetFramebufferSurfaces(bool using_color
                          boost::icl::length(depth_vp_interval));
      }
  
@@ -10501,7 +10741,7 @@ index 7313f0d4819e36e7feecbd8479c6ef404d036887..d1e6f4486b88d87d016b2cf91c03076f
      };
  
      auto [it, new_framebuffer] = framebuffers.try_emplace(fb_params);
-@@ -811,6 +1192,21 @@ FramebufferHelper<T> RasterizerCache<T>::GetFramebufferSurfaces(bool using_color
+@@ -822,6 +1192,21 @@ FramebufferHelper<T> RasterizerCache<T>::GetFramebufferSurfaces(bool using_color
          Surface* depth_surface = depth_id ? &slot_surfaces[depth_id] : nullptr;
          it->second = slot_framebuffers.insert(runtime, fb_params, color_surface, depth_surface);
      }
@@ -10523,7 +10763,7 @@ index 7313f0d4819e36e7feecbd8479c6ef404d036887..d1e6f4486b88d87d016b2cf91c03076f
  
      return FramebufferHelper<T>{this, &slot_framebuffers[it->second],
                                  regs.framebuffer.framebuffer.IsFlipped(), regs.rasterizer, fb_rect};
-@@ -1017,6 +1413,7 @@ void RasterizerCache<T>::ValidateSurface(SurfaceId surface_id, PAddr addr, u32 s
+@@ -1028,6 +1413,7 @@ void RasterizerCache<T>::ValidateSurface(SurfaceId surface_id, PAddr addr, u32 s
          level = surface.LevelOf(addr);
          level_interval = surface.LevelInterval(level);
      }
@@ -10531,7 +10771,7 @@ index 7313f0d4819e36e7feecbd8479c6ef404d036887..d1e6f4486b88d87d016b2cf91c03076f
  
      auto notify_validated = [&](SurfaceInterval interval) {
          slot_surfaces[surface_id].MarkValid(interval);
-@@ -1054,7 +1451,7 @@ void RasterizerCache<T>::ValidateSurface(SurfaceId surface_id, PAddr addr, u32 s
+@@ -1065,7 +1451,7 @@ void RasterizerCache<T>::ValidateSurface(SurfaceId surface_id, PAddr addr, u32 s
  
          // Try to find surface in cache with different format
          // that can can be reinterpreted to the requested format.
@@ -10540,7 +10780,7 @@ index 7313f0d4819e36e7feecbd8479c6ef404d036887..d1e6f4486b88d87d016b2cf91c03076f
              notify_validated(interval);
              continue;
          }
-@@ -1076,6 +1473,7 @@ void RasterizerCache<T>::ValidateSurface(SurfaceId surface_id, PAddr addr, u32 s
+@@ -1087,6 +1473,7 @@ void RasterizerCache<T>::ValidateSurface(SurfaceId surface_id, PAddr addr, u32 s
  
  template <class T>
  void RasterizerCache<T>::UploadSurface(Surface& surface, SurfaceInterval interval) {
@@ -10548,7 +10788,16 @@ index 7313f0d4819e36e7feecbd8479c6ef404d036887..d1e6f4486b88d87d016b2cf91c03076f
      MICROPROFILE_SCOPE(RasterizerCache_UploadSurface);
  
      const SurfaceParams load_info = surface.FromInterval(interval);
-@@ -1241,6 +1639,8 @@ bool RasterizerCache<T>::UploadCustomSurface(SurfaceId surface_id, SurfaceInterv
+@@ -1236,7 +1623,7 @@ bool RasterizerCache<T>::UploadCustomSurface(SurfaceId surface_id, SurfaceInterv
+             if (!replaced.IsCustom()) {
+                 replaced.flags &= ~SurfaceFlagBits::Custom;
+             }
+-            SentenceSurface(old_id);
++            sentenced.emplace_back(old_id, runtime.GetResourceTick());
+         }
+ 
+         // swap_and_insert can grow slot_surfaces, so the reference above may be dangling
+@@ -1252,6 +1639,8 @@ bool RasterizerCache<T>::UploadCustomSurface(SurfaceId surface_id, SurfaceInterv
  
  template <class T>
  void RasterizerCache<T>::DownloadSurface(Surface& surface, SurfaceInterval interval) {
@@ -10557,7 +10806,7 @@ index 7313f0d4819e36e7feecbd8479c6ef404d036887..d1e6f4486b88d87d016b2cf91c03076f
      MICROPROFILE_SCOPE(RasterizerCache_DownloadSurface);
  
      const SurfaceParams flush_info = surface.FromInterval(interval);
-@@ -1271,6 +1671,7 @@ void RasterizerCache<T>::DownloadSurface(Surface& surface, SurfaceInterval inter
+@@ -1282,6 +1671,7 @@ void RasterizerCache<T>::DownloadSurface(Surface& surface, SurfaceInterval inter
  
  template <class T>
  void RasterizerCache<T>::DownloadFillSurface(Surface& surface, SurfaceInterval interval) {
@@ -10565,7 +10814,7 @@ index 7313f0d4819e36e7feecbd8479c6ef404d036887..d1e6f4486b88d87d016b2cf91c03076f
      const u32 flush_start = boost::icl::first(interval);
      const u32 flush_end = boost::icl::last_next(interval);
      ASSERT(flush_start >= surface.addr && flush_end <= surface.end);
-@@ -1302,7 +1703,8 @@ void RasterizerCache<T>::DownloadFillSurface(Surface& surface, SurfaceInterval i
+@@ -1313,7 +1703,8 @@ void RasterizerCache<T>::DownloadFillSurface(Surface& surface, SurfaceInterval i
  }
  
  template <class T>
@@ -10575,7 +10824,7 @@ index 7313f0d4819e36e7feecbd8479c6ef404d036887..d1e6f4486b88d87d016b2cf91c03076f
                                                      const SurfaceInterval& interval) {
      SurfaceId reinterpret_id =
          FindMatch<MatchFlags::Reinterpret>(params, ScaleMatch::Ignore, interval);
-@@ -1328,7 +1730,12 @@ bool RasterizerCache<T>::ValidateByReinterpretation(Surface& surface, SurfacePar
+@@ -1339,7 +1730,12 @@ bool RasterizerCache<T>::ValidateByReinterpretation(Surface& surface, SurfacePar
              .dst_offset = {dst_rect.left, dst_rect.bottom},
              .extent = {src_rect.GetWidth(), src_rect.GetHeight()},
          };
@@ -10589,7 +10838,7 @@ index 7313f0d4819e36e7feecbd8479c6ef404d036887..d1e6f4486b88d87d016b2cf91c03076f
      }
  
      bool has_invalid = false;
-@@ -1361,6 +1768,7 @@ bool RasterizerCache<T>::ValidateByReinterpretation(Surface& surface, SurfacePar
+@@ -1372,6 +1768,7 @@ bool RasterizerCache<T>::ValidateByReinterpretation(Surface& surface, SurfacePar
  
  template <class T>
  void RasterizerCache<T>::ClearAll(bool flush) {
@@ -10597,7 +10846,7 @@ index 7313f0d4819e36e7feecbd8479c6ef404d036887..d1e6f4486b88d87d016b2cf91c03076f
      const auto flush_interval = PageMap::interval_type::right_open(0x0, 0xFFFFFFFF);
      // Force flush all surfaces from the cache
      if (flush) {
-@@ -1380,6 +1788,7 @@ void RasterizerCache<T>::ClearAll(bool flush) {
+@@ -1391,6 +1788,7 @@ void RasterizerCache<T>::ClearAll(bool flush) {
      // Remove the whole cache without really looking at it.
      cached_pages -= flush_interval;
      dirty_regions.clear();
@@ -10605,7 +10854,7 @@ index 7313f0d4819e36e7feecbd8479c6ef404d036887..d1e6f4486b88d87d016b2cf91c03076f
      page_table.clear();
  }
  
-@@ -1390,6 +1799,12 @@ void RasterizerCache<T>::FlushRegion(PAddr addr, u32 size, SurfaceId flush_surfa
+@@ -1401,6 +1799,12 @@ void RasterizerCache<T>::FlushRegion(PAddr addr, u32 size, SurfaceId flush_surfa
      }
  
      const SurfaceInterval flush_interval(addr, addr + size);
@@ -10618,7 +10867,7 @@ index 7313f0d4819e36e7feecbd8479c6ef404d036887..d1e6f4486b88d87d016b2cf91c03076f
      SurfaceRegions flushed_intervals;
  
      for (const auto& [region, surface_id] : RangeFromInterval(dirty_regions, flush_interval)) {
-@@ -1427,7 +1842,37 @@ void RasterizerCache<T>::FlushRegion(PAddr addr, u32 size, SurfaceId flush_surfa
+@@ -1438,7 +1842,37 @@ void RasterizerCache<T>::FlushRegion(PAddr addr, u32 size, SurfaceId flush_surfa
      }
  
      // Reset dirty regions
@@ -10657,7 +10906,7 @@ index 7313f0d4819e36e7feecbd8479c6ef404d036887..d1e6f4486b88d87d016b2cf91c03076f
  }
  
  template <class T>
-@@ -1440,6 +1885,25 @@ void RasterizerCache<T>::InvalidateRegion(PAddr addr, u32 size, SurfaceId region
+@@ -1451,6 +1885,25 @@ void RasterizerCache<T>::InvalidateRegion(PAddr addr, u32 size, SurfaceId region
      if (size == 0) [[unlikely]] {
          return;
      }
@@ -10683,7 +10932,7 @@ index 7313f0d4819e36e7feecbd8479c6ef404d036887..d1e6f4486b88d87d016b2cf91c03076f
  
      const SurfaceInterval invalid_interval(addr, addr + size);
  
-@@ -1464,7 +1928,18 @@ void RasterizerCache<T>::InvalidateRegion(PAddr addr, u32 size, SurfaceId region
+@@ -1475,7 +1928,18 @@ void RasterizerCache<T>::InvalidateRegion(PAddr addr, u32 size, SurfaceId region
              return;
          }
          const auto interval = surface.GetInterval() & invalid_interval;
@@ -10703,7 +10952,7 @@ index 7313f0d4819e36e7feecbd8479c6ef404d036887..d1e6f4486b88d87d016b2cf91c03076f
          if (!surface.IsFullyInvalid()) {
              return;
          }
-@@ -1473,13 +1948,37 @@ void RasterizerCache<T>::InvalidateRegion(PAddr addr, u32 size, SurfaceId region
+@@ -1484,38 +1948,62 @@ void RasterizerCache<T>::InvalidateRegion(PAddr addr, u32 size, SurfaceId region
  
      if (region_owner_id) {
          dirty_regions.set({invalid_interval, region_owner_id});
@@ -10742,15 +10991,41 @@ index 7313f0d4819e36e7feecbd8479c6ef404d036887..d1e6f4486b88d87d016b2cf91c03076f
  }
  
  template <class T>
-@@ -1504,6 +2003,7 @@ SurfaceId RasterizerCache<T>::CreateSurface(const SurfaceParams& params,
+ SurfaceId RasterizerCache<T>::CreateSurface(const SurfaceParams& params,
+                                             const SurfaceFlagBits& initial_flags) {
+     const SurfaceId surface_id = [&] {
+-        const u64 resource_recycle_tick = runtime.GetResourceRecycleTick();
++        const u64 resource_free_tick = runtime.GetResourceFreeTick();
+         // Try to find a matching texture in the deletion queue
+-        const auto it = std::find_if(sentenced.begin(), sentenced.end(), [&](const auto& entry) {
+-            const Surface& surface = slot_surfaces[entry.surface_id];
++        const auto it = std::find_if(sentenced.begin(), sentenced.end(), [&](const auto& pair) {
+             return
+                 // Only recycle the texture if:
+-                // The texture-runtime allows it to be reused
+-                (resource_recycle_tick > entry.resource_tick)
++                // The texture-runtime is completely done with it
++                (resource_free_tick > pair.second)
+                 // The surface parameters match the incoming texture
+-                && (surface == params)
++                && (slot_surfaces[pair.first] == params)
+                 // Its resolution scale is equal or less than the incoming texture
+-                && (surface.res_scale <= params.res_scale)
++                && (slot_surfaces[pair.first].res_scale <= params.res_scale)
+                 // Its sample count is equal or less than the incoming texture
+-                && (surface.sample_count <= params.sample_count);
++                && (slot_surfaces[pair.first].sample_count <= params.sample_count);
+         });
+         // If a matching texture was found in the deletion queue, recycle it.
          if (it != sentenced.end()) {
-             const SurfaceId surface_id = it->first;
+-            const SurfaceId surface_id = it->surface_id;
++            const SurfaceId surface_id = it->first;
              sentenced.erase(it);
 +            Vulkan::GammaStats::Add(Vulkan::GammaStats::SurfacesRecycled);
              return surface_id;
          }
          return slot_surfaces.insert(runtime, params, initial_flags);
-@@ -1520,6 +2020,7 @@ SurfaceId RasterizerCache<T>::CreateSurface(const SurfaceParams& params,
+@@ -1532,6 +2020,7 @@ SurfaceId RasterizerCache<T>::CreateSurface(const SurfaceParams& params,
  
  template <class T>
  void RasterizerCache<T>::RegisterSurface(SurfaceId surface_id) {
@@ -10758,7 +11033,7 @@ index 7313f0d4819e36e7feecbd8479c6ef404d036887..d1e6f4486b88d87d016b2cf91c03076f
      Surface& surface = slot_surfaces[surface_id];
      ASSERT_MSG(False(surface.flags & SurfaceFlagBits::Registered),
                 "Trying to register an already registered surface");
-@@ -1532,6 +2033,7 @@ void RasterizerCache<T>::RegisterSurface(SurfaceId surface_id) {
+@@ -1544,6 +2033,7 @@ void RasterizerCache<T>::RegisterSurface(SurfaceId surface_id) {
  
  template <class T>
  void RasterizerCache<T>::UnregisterSurface(SurfaceId surface_id) {
@@ -10766,7 +11041,15 @@ index 7313f0d4819e36e7feecbd8479c6ef404d036887..d1e6f4486b88d87d016b2cf91c03076f
      Surface& surface = slot_surfaces[surface_id];
      ASSERT_MSG(True(surface.flags & SurfaceFlagBits::Registered),
                 "Trying to unregister an already unregistered surface");
-@@ -1563,6 +2065,19 @@ void RasterizerCache<T>::UnregisterSurface(SurfaceId surface_id) {
+@@ -1568,13 +2058,26 @@ void RasterizerCache<T>::UnregisterSurface(SurfaceId surface_id) {
+ 
+     if (surface.type != SurfaceType::Fill) {
+         RemoveTextureCubeFace(surface_id);
+-        SentenceSurface(surface_id);
++        sentenced.emplace_back(surface_id, runtime.GetResourceTick());
+         return;
+     }
+ 
      slot_surfaces.erase(surface_id);
  }
  
@@ -10786,7 +11069,7 @@ index 7313f0d4819e36e7feecbd8479c6ef404d036887..d1e6f4486b88d87d016b2cf91c03076f
  template <class T>
  void RasterizerCache<T>::UnregisterAll() {
      FlushAll();
-@@ -1599,6 +2114,13 @@ void RasterizerCache<T>::UpdatePagesCachedCount(PAddr addr, u32 size, int delta)
+@@ -1611,6 +2114,13 @@ void RasterizerCache<T>::UpdatePagesCachedCount(PAddr addr, u32 size, int delta)
  
          if (delta > 0 && count == delta) {
              memory.RasterizerMarkRegionCached(interval_start_addr, interval_size, true);
@@ -10801,7 +11084,7 @@ index 7313f0d4819e36e7feecbd8479c6ef404d036887..d1e6f4486b88d87d016b2cf91c03076f
              memory.RasterizerMarkRegionCached(interval_start_addr, interval_size, false);
          } else {
 diff --git a/src/video_core/rasterizer_cache/rasterizer_cache_base.h b/src/video_core/rasterizer_cache/rasterizer_cache_base.h
-index 0f5883fb151ba47fb09931f0cca39cdedc833c5d..d985cae869d73afc23157975ffc8a1f6f92e652a 100644
+index 56214959e988940baa2f362c57c8434e03a7879f..d985cae869d73afc23157975ffc8a1f6f92e652a 100644
 --- a/src/video_core/rasterizer_cache/rasterizer_cache_base.h
 +++ b/src/video_core/rasterizer_cache/rasterizer_cache_base.h
 @@ -84,9 +84,30 @@ public:
@@ -10881,7 +11164,16 @@ index 0f5883fb151ba47fb09931f0cca39cdedc833c5d..d985cae869d73afc23157975ffc8a1f6
      SurfaceId GetTextureSurface(const Pica::Texture::TextureInfo& info, u32 max_level = 0);
  
      /// Get a texture cube based on the texture configuration
-@@ -170,6 +223,12 @@ private:
+@@ -164,15 +217,18 @@ private:
+     SurfaceId FindMatch(const SurfaceParams& params, ScaleMatch match_scale_type,
+                         std::optional<SurfaceInterval> validate_interval = std::nullopt);
+ 
+-    /// Queues a surface for deletion. It can be recycled until the garbage collector deletes it.
+-    void SentenceSurface(SurfaceId surface_id);
+-
+     /// Unregisters sentenced surfaces that have surpassed the destruction threshold.
+     void RunGarbageCollector();
+ 
      /// Removes any framebuffers that reference the provided surface_id.
      void RemoveFramebuffers(SurfaceId surface_id);
  
@@ -10894,7 +11186,7 @@ index 0f5883fb151ba47fb09931f0cca39cdedc833c5d..d985cae869d73afc23157975ffc8a1f6
      /// Removes any references of the provided surface id from cached texture cubes.
      void RemoveTextureCubeFace(SurfaceId surface_id);
  
-@@ -192,7 +251,7 @@ private:
+@@ -195,7 +251,7 @@ private:
      void DownloadFillSurface(Surface& surface, SurfaceInterval interval);
  
      /// Attempt to find a reinterpretable surface in the cache and use it to copy for validation
@@ -10903,23 +11195,32 @@ index 0f5883fb151ba47fb09931f0cca39cdedc833c5d..d985cae869d73afc23157975ffc8a1f6
                                      const SurfaceInterval& interval);
  
      /// Create a new surface
-@@ -210,6 +269,11 @@ private:
+@@ -213,16 +269,12 @@ private:
      /// Increase/decrease the number of surface in pages touching the specified region
      void UpdatePagesCachedCount(PAddr addr, u32 size, int delta);
  
+-private:
+-    /// Frames a sentenced surface is kept for recycling after the runtime is done with it.
+-    static constexpr u64 RECYCLE_FRAMES = 9;
+-
+-    struct SentencedSurface {
+-        SurfaceId surface_id;
+-        u64 resource_tick; ///< Runtime resource tick when the surface was sentenced.
+-        u64 frame;         ///< Renderer frame when the surface was sentenced.
+-    };
 +    /// GammaOS: re-evaluates, for every page touching [lo, hi), whether CPU reads may skip the
 +    /// flush (no dirty region overlaps the page) and tells the memory system when that changes.
 +    /// `known_dirty` skips the lookup when the caller just marked the whole range dirty.
 +    void UpdateReadablePages(PAddr lo, PAddr hi, bool known_dirty = false);
-+
- private:
+ 
++private:
      Memory::MemorySystem& memory;
      CustomTexManager& custom_tex_manager;
-@@ -220,15 +284,73 @@ private:
+     Runtime& runtime;
+@@ -232,15 +284,73 @@ private:
      tsl::robin_pg_map<u64, std::vector<SurfaceId>, Common::IdentityHash<u64>> page_table;
      std::unordered_map<FramebufferParams, FramebufferId> framebuffers;
      std::unordered_map<SamplerParams, SamplerId> samplers;
--    std::list<std::pair<SurfaceId, u64>> sentenced;
 +    // GammaOS: a sentenced surface also remembers the collector frame in which the
 +    // GPU was first seen done with it, so it can stay recyclable for a few frames.
 +    struct SentencedSurface {
@@ -10928,7 +11229,7 @@ index 0f5883fb151ba47fb09931f0cca39cdedc833c5d..d985cae869d73afc23157975ffc8a1f6
 +        u64 second;     // resource tick of its last use
 +        u64 idle_since = 0; // collector frame it became idle in (0 = still in use)
 +    };
-+    std::list<SentencedSurface> sentenced;
+     std::list<SentencedSurface> sentenced;
 +    u64 gc_frame = 1;
      Common::SlotVector<Surface> slot_surfaces;
      Common::SlotVector<Sampler> slot_samplers;
@@ -11101,10 +11402,10 @@ index fef649e62da529d4b512098674ed4201555f1d9e..e5cefc0855c9b7145556bb096e146420
      bool AccelerateTextureCopy(const Pica::DisplayTransferConfig& config) override;
      bool AccelerateFill(const Pica::MemoryFillConfig& config) override;
 diff --git a/src/video_core/renderer_opengl/gl_texture_runtime.h b/src/video_core/renderer_opengl/gl_texture_runtime.h
-index 985fe18ab9afa03835b64313bf8a4dcb617bd621..572e89050b0e9133f47ed893fc9f605819d7809a 100644
+index 0b9e847a52611f0fe83783feb0d17f879658cb7d..9443cc4255ab2e3c344625de38e59f48ed6d8913 100644
 --- a/src/video_core/renderer_opengl/gl_texture_runtime.h
 +++ b/src/video_core/renderer_opengl/gl_texture_runtime.h
-@@ -133,6 +133,11 @@ public:
+@@ -142,6 +142,11 @@ public:
      GLuint CopyHandle() noexcept;
  
      /// Uploads pixel data in staging to a rectangle region of the surface texture
@@ -11423,7 +11724,7 @@ index 0000000000000000000000000000000000000000..38ea505bb13be02a0b554c3e9ff2e965
 +
 +} // namespace Vulkan::GammaLcd
 diff --git a/src/video_core/renderer_vulkan/renderer_vulkan.cpp b/src/video_core/renderer_vulkan/renderer_vulkan.cpp
-index 219d11ce3013e9fb59f6c0c2d951d38c66ddecfb..1b7278782118ed1f662a429d3915cab4ed0ebcff 100644
+index e94eeb1378fdfc8670a99152b7588d4239ff8207..1b7278782118ed1f662a429d3915cab4ed0ebcff 100644
 --- a/src/video_core/renderer_vulkan/renderer_vulkan.cpp
 +++ b/src/video_core/renderer_vulkan/renderer_vulkan.cpp
 @@ -12,6 +12,9 @@
@@ -12185,11 +12486,11 @@ index 219d11ce3013e9fb59f6c0c2d951d38c66ddecfb..1b7278782118ed1f662a429d3915cab4
  #ifndef ANDROID
      if (Settings::values.layout_option.GetValue() == Settings::LayoutOption::SeparateWindows) {
          ASSERT(secondary_window);
-@@ -1173,14 +1752,173 @@ void RendererVulkan::SwapBuffers() {
-         RenderToWindow(*secondary_present_window_ptr, secondary_layout, false);
+@@ -1174,14 +1753,172 @@ void RendererVulkan::SwapBuffers() {
          secondary_window->PollEvents();
      }
-+#endif
+ #endif
+-    // Submit the work of a skipped frame without waiting for the GPU.
 +#ifdef ANDROID
 +    {
 +        const double d = MsSince(trace_t2);
@@ -12198,9 +12499,9 @@ index 219d11ce3013e9fb59f6c0c2d951d38c66ddecfb..1b7278782118ed1f662a429d3915cab4
 +    }
 +    const auto trace_tfin = std::chrono::steady_clock::now();
 +    if (!screenRendered) g_swap_trace.skipped++;
- #endif
++#endif
      if (!screenRendered) {
--        scheduler.Finish();
+-        scheduler.Flush();
 +        // GammaOS: submit without waiting for the GPU. Waiting here (Finish) stalled the
 +        // emulation for the whole GPU frame on every repeated frame of a 30 fps game, so the
 +        // CPU and GPU never overlapped; resources still in use are protected by their fences.
@@ -12360,7 +12661,7 @@ index 219d11ce3013e9fb59f6c0c2d951d38c66ddecfb..1b7278782118ed1f662a429d3915cab4
  }
  
  void RendererVulkan::LimitFramesAheadOfGpu() {
-@@ -1493,6 +2231,16 @@ bool RendererVulkan::TryRenderScreenshotWithHostMemory() {
+@@ -1494,6 +2231,16 @@ bool RendererVulkan::TryRenderScreenshotWithHostMemory() {
      return true;
  }
  
@@ -12499,10 +12800,10 @@ index 7b921e5fb847d385de3338b78dfb1225aeab093a..c85fdcba4c983fc24eb84194365d9085
  
  } // namespace Vulkan
 diff --git a/src/video_core/renderer_vulkan/vk_blit_helper.cpp b/src/video_core/renderer_vulkan/vk_blit_helper.cpp
-index 957ce2e3b7266edab2dfc086de057e51ab46b023..133be28b60076f8da5953df1dfa3cc845d937acb 100644
+index 4ac3b6f45607b4313c170010e53cc86270a3f7bb..7f6ee7c8648599ac8b0558b5d8c03797c59a1eeb 100644
 --- a/src/video_core/renderer_vulkan/vk_blit_helper.cpp
 +++ b/src/video_core/renderer_vulkan/vk_blit_helper.cpp
-@@ -444,6 +444,7 @@ bool BlitHelper::ConvertDS24S8ToRGBA8(Surface& source, Surface& dest,
+@@ -524,6 +524,7 @@ bool BlitHelper::ConvertDS24S8ToRGBA8(Surface& source, Surface& dest,
  
      renderpass_cache.EndRendering();
  
@@ -12510,7 +12811,7 @@ index 957ce2e3b7266edab2dfc086de057e51ab46b023..133be28b60076f8da5953df1dfa3cc84
      scheduler.Record([this, pipeline, descriptor_set, copy, src_image = source.Image(src_type),
                        dst_image = dest.Image(src_type)](vk::CommandBuffer cmdbuf) {
          const std::array pre_barriers = {
-@@ -561,6 +562,7 @@ bool BlitHelper::DepthToBuffer(Surface& source, vk::Buffer buffer,
+@@ -641,6 +642,7 @@ bool BlitHelper::DepthToBuffer(Surface& source, vk::Buffer buffer,
                             vk::DescriptorType::eStorageBuffer);
  
      renderpass_cache.EndRendering();
@@ -17910,7 +18211,7 @@ index 62c577dca7024a4c19833b9602daa5be5bc39d63..88e0b579236f55a8a0f403354cf199de
      auto& handle = handles[type == Type::Current ? current : type];
      if (auto image_view = handle.image_views[view_type]) {
 diff --git a/src/video_core/renderer_vulkan/vk_texture_runtime.h b/src/video_core/renderer_vulkan/vk_texture_runtime.h
-index b10fd4d7383738ed9c523812f91f0680816876b3..3d85fe2a4aa8306089443be239cf6638092dd368 100644
+index 16df4d273ddf71be8f0813aea41266f33280c300..6f3ddd0e888747c78ec736c648b37bb7e8004568 100644
 --- a/src/video_core/renderer_vulkan/vk_texture_runtime.h
 +++ b/src/video_core/renderer_vulkan/vk_texture_runtime.h
 @@ -4,6 +4,8 @@
@@ -17922,7 +18223,7 @@ index b10fd4d7383738ed9c523812f91f0680816876b3..3d85fe2a4aa8306089443be239cf6638
  #include <span>
  #include "video_core/rasterizer_cache/framebuffer_base.h"
  #include "video_core/rasterizer_cache/rasterizer_cache_base.h"
-@@ -141,6 +143,20 @@ public:
+@@ -147,6 +149,20 @@ public:
      /// Submits and waits for current GPU work.
      void Finish();
  
@@ -17943,7 +18244,7 @@ index b10fd4d7383738ed9c523812f91f0680816876b3..3d85fe2a4aa8306089443be239cf6638
      /// Maps an internal staging buffer of the provided size for pixel uploads/downloads
      VideoCore::StagingData FindStaging(u32 size, bool upload);
  
-@@ -169,12 +185,19 @@ public:
+@@ -175,12 +191,19 @@ public:
  
  private:
      /// Clears a partial texture rect using a clear rectangle
@@ -17964,7 +18265,7 @@ index b10fd4d7383738ed9c523812f91f0680816876b3..3d85fe2a4aa8306089443be239cf6638
      BlitHelper blit_helper;
      StreamBuffer upload_buffer;
      StreamBuffer download_buffer;
-@@ -252,6 +275,13 @@ public:
+@@ -258,6 +281,13 @@ public:
          return ImageView(ViewType::Storage);
      }
  
@@ -17978,7 +18279,7 @@ index b10fd4d7383738ed9c523812f91f0680816876b3..3d85fe2a4aa8306089443be239cf6638
      /// Uploads pixel data in staging to a rectangle region of the surface texture
      void Upload(const VideoCore::BufferTextureCopy& upload, const VideoCore::StagingData& staging);
  
-@@ -294,6 +324,7 @@ public:
+@@ -300,6 +330,7 @@ public:
      vk::UniqueImageView storage_view;
      bool is_framebuffer{};
      bool is_storage{};
@@ -17986,7 +18287,7 @@ index b10fd4d7383738ed9c523812f91f0680816876b3..3d85fe2a4aa8306089443be239cf6638
  };
  
  class Framebuffer : public VideoCore::FramebufferParams {
-@@ -361,6 +392,14 @@ public:
+@@ -367,6 +398,14 @@ public:
          return render_pass;
      }
  
@@ -18002,74 +18303,389 @@ index b10fd4d7383738ed9c523812f91f0680816876b3..3d85fe2a4aa8306089443be239cf6638
          return res_scale;
      }
 diff --git a/src/video_core/right_eye_disabler.cpp b/src/video_core/right_eye_disabler.cpp
-index 15f8d82a7442ca15abbeea1714f9f974e2cb987e..2995aeb3655bf3df37e7d405d5491f40ec42ca47 100644
+index f9e6c287fe5a8776eb4a14bb3d9986878eb3ab84..2995aeb3655bf3df37e7d405d5491f40ec42ca47 100644
 --- a/src/video_core/right_eye_disabler.cpp
 +++ b/src/video_core/right_eye_disabler.cpp
-@@ -6,9 +6,12 @@
+@@ -2,210 +2,84 @@
+ // Licensed under GPLv3 or any later version
+ // Refer to the LICENSE.txt file included.
+ 
+-#include <algorithm>
+ #include "common/settings.h"
  #include "right_eye_disabler.h"
  #include "video_core/gpu.h"
  #include "video_core/gpu_impl.h"
 +#include "video_core/renderer_vulkan/vk_gammaos_stats.h"
  
  namespace VideoCore {
--bool RightEyeDisabler::ShouldAllowCmdQueueTrigger(PAddr addr, u32 size) {
 +bool RightEyeDisabler::ShouldAllowCmdQueueTrigger(PAddr addr, u32 size, const u32* words) {
 +    namespace GS = Vulkan::GammaStats;
 +    GS::Add(GS::CmdLists);
-     if (!enabled || !enable_for_frame)
-         return true;
++    if (!enabled || !enable_for_frame)
++        return true;
  
-@@ -20,14 +23,18 @@ bool RightEyeDisabler::ShouldAllowCmdQueueTrigger(PAddr addr, u32 size) {
+-namespace {
+-
+-template <std::size_t N>
+-void Register(std::array<PAddr, N>& buffers, u32& next, PAddr address) {
+-    if (address != 0 && std::find(buffers.begin(), buffers.end(), address) == buffers.end()) {
+-        buffers[next] = address;
+-        next = (next + 1) % N;
+-    }
+-}
+-
+-template <std::size_t N>
+-bool AnyWithin(const std::array<PAddr, N>& buffers, PAddr start, PAddr end) {
+-    return std::any_of(buffers.begin(), buffers.end(), [start, end](PAddr address) {
+-        return address != 0 && address >= start && address < end;
+-    });
+-}
+-
+-u32 TransferBytesPerPixel(Pica::PixelFormat format) {
+-    switch (format) {
+-    case Pica::PixelFormat::RGB8:
+-        return 3;
+-    case Pica::PixelFormat::RGB565:
+-    case Pica::PixelFormat::RGB5A1:
+-    case Pica::PixelFormat::RGBA4:
+-        return 2;
+-    default:
+-        return 4;
+-    }
+-}
+-
+-} // Anonymous namespace
++    constexpr u32 top_screen_size = 0x00469000;
+ 
+-void RightEyeDisabler::SetEnabled(bool enable) {
+-    enabled = enable;
+-    if (!enabled) {
+-        SetActive(false);
+-    }
+-}
+-
+-void RightEyeDisabler::SetActive(bool enable) {
+-    if (active == enable) {
+-        return;
++    if (report_end_frame_pending) {
++        ReportEndFrame();
++        report_end_frame_pending = false;
      }
-     cmd_queue_trigger_happened = true;
+-    Reset();
+-    active = enable;
+-    gpu.impl->pica.SetTrackDrawnTargets(active);
+-}
+-
+-void RightEyeDisabler::Reset() {
+-    left_buffers = {};
+-    right_buffers = {};
+-    left_next = 0;
+-    right_next = 0;
+-    left_targets = {};
+-    left_target_next = 0;
+-    left_input = 0;
+-    ResetEye();
+-}
++    cmd_queue_trigger_happened = true;
  
--    auto guess = gpu.impl->pica.GuessCmdRenderProperties(addr, size);
+-void RightEyeDisabler::ResetEye() {
+-    layout = Layout::None;
+-    eye_candidate = Layout::None;
+-    eye_window = false;
+-    eye_read = false;
+-    eye_input = 0;
+-    eye_color_buffer = 0;
+-    eye_color_buffer_size = 0;
+-    eye_depth_buffer = 0;
+-    eye_viewport_height = 0;
+-    eye_viewport_y = 0;
+-    skipping = false;
+-    UpdateSkippedDraws();
+-}
+-
+-void RightEyeDisabler::OnTopScreenSwap(PAddr left, PAddr right) {
+-    // Nothing is tracked in 2D mode, where the game draws no right eye.
+-    SetActive(enabled && Settings::values.disable_right_eye_render.GetValue() && right != 0 &&
+-              right != left);
+-    if (!active) {
+-        return;
 +    auto guess = gpu.impl->pica.GuessCmdRenderProperties(addr, size, words);
 +    if (guess.vp_height == top_screen_size) GS::Add(GS::CmdListsTop);
-     if (guess.has_draw && guess.vp_height == top_screen_size && !top_screen_blocked) {
-         if (top_screen_buf == 0) {
-             top_screen_buf = guess.paddr;
-         }
-         top_screen_drawn = true;
--        if (top_screen_transfered) {
++    if (guess.has_draw && guess.vp_height == top_screen_size && !top_screen_blocked) {
++        if (top_screen_buf == 0) {
++            top_screen_buf = guess.paddr;
++        }
++        top_screen_drawn = true;
 +        // GammaOS: only block a list that renders nothing but top screen sized passes.
 +        if (top_screen_transfered &&
 +            gpu.impl->pica.CmdListOnlyUsesViewportHeight(addr, size, top_screen_size)) {
-             cmd_trigger_blocked = true;
++            cmd_trigger_blocked = true;
 +            GS::Add(GS::CmdListsBlocked);
-             return false;
-         }
++            return false;
++        }
      }
-@@ -36,6 +43,8 @@ bool RightEyeDisabler::ShouldAllowCmdQueueTrigger(PAddr addr, u32 size) {
-     return true;
+ 
+-    skipping = layout == Layout::Separate || layout == Layout::Split;
+-    eye_window = false;
+-    UpdateSkippedDraws();
+-
+-    Register(left_buffers, left_next, left);
+-    if (std::find(left_buffers.begin(), left_buffers.end(), right) == left_buffers.end()) {
+-        Register(right_buffers, right_next, right);
+-    }
++    cmd_trigger_blocked = false;
++    return true;
  }
- bool RightEyeDisabler::ShouldAllowDisplayTransfer(PAddr src_address, size_t size) {
++bool RightEyeDisabler::ShouldAllowDisplayTransfer(PAddr src_address, size_t size) {
 +    namespace GS = Vulkan::GammaStats;
 +    GS::Add(GS::Transfers);
-     if (!enabled || !enable_for_frame)
-         return true;
++    if (!enabled || !enable_for_frame)
++        return true;
  
-@@ -46,6 +55,7 @@ bool RightEyeDisabler::ShouldAllowDisplayTransfer(PAddr src_address, size_t size
- 
-         if (src_address == top_screen_buf && cmd_trigger_blocked) {
-             top_screen_blocked = true;
-+            GS::Add(GS::TransfersBlocked);
-             return false;
+-void RightEyeDisabler::OnDisplayTransfer(const Pica::DisplayTransferConfig& config) {
+-    if (!active) {
+-        return;
+-    }
+-
+-    const PAddr input = config.GetPhysicalInputAddress();
+-    const PAddr output = config.GetPhysicalOutputAddress();
+-    const PAddr output_end = output + config.output_width * config.output_height *
+-                                          TransferBytesPerPixel(config.output_format);
+-    // The input may start some rows into the target.
+-    const auto target = gpu.impl->pica.FindDrawnTarget(input);
+-
+-    if (AnyWithin(left_buffers, output, output_end)) {
+-        Register(left_targets, left_target_next, target ? target->color_buffer : input);
+-        left_input = input;
+-        if (eye_color_buffer != 0 && input == eye_input) {
+-            eye_window = true;
+-            if (layout == Layout::Shared) {
+-                skipping = true;
+-                UpdateSkippedDraws();
+-            }
++    if (size >= 400 && !top_screen_blocked) {
++        if (top_screen_drawn && src_address == top_screen_buf) {
++            top_screen_transfered = true;
          }
+-        return;
+-    }
+-
+-    if (!AnyWithin(right_buffers, output, output_end)) {
+-        return;
+-    }
+-    if (!target) {
+-        ResetEye();
+-        return;
+-    }
+ 
+-    const bool again = target->color_buffer == eye_color_buffer && input == eye_input && !eye_read;
+-    const bool copied_to_left = std::find(left_targets.begin(), left_targets.end(),
+-                                          target->color_buffer) != left_targets.end();
+-    const bool left_in_target = left_input >= target->color_buffer &&
+-                                left_input < target->color_buffer + target->color_buffer_size;
+-    if (!copied_to_left) {
+-        eye_candidate = Layout::Separate;
+-    } else if (left_in_target && left_input != input) {
+-        eye_candidate = Layout::Split;
+-    } else {
+-        eye_candidate = Layout::Shared;
++        if (src_address == top_screen_buf && cmd_trigger_blocked) {
++            top_screen_blocked = true;
++            GS::Add(GS::TransfersBlocked);
++            return false;
++        }
      }
+-    layout = again ? eye_candidate : Layout::None;
+-    eye_window = false;
+-    eye_read = false;
+-
+-    eye_input = input;
+-    eye_color_buffer = target->color_buffer;
+-    eye_color_buffer_size = target->color_buffer_size;
+-    eye_depth_buffer = target->depth_buffer;
+-    eye_viewport_height = target->viewport_height;
+ 
+-    const s32 row = static_cast<s32>((input - target->color_buffer) / target->stride);
+-    eye_viewport_y = target->height - row - target->viewport_rows;
+-
+-    skipping = layout == Layout::Separate || layout == Layout::Split;
+-    UpdateSkippedDraws();
++    if (cmd_queue_trigger_happened)
++        display_tranfer_happened = true;
++    return true;
+ }
+-
+-void RightEyeDisabler::OnTextureCopy(PAddr input) {
+-    if (!active || eye_color_buffer == 0) {
+-        return;
+-    }
+-    const bool in_color =
+-        input >= eye_color_buffer && input < eye_color_buffer + eye_color_buffer_size;
+-    const bool in_depth =
+-        input >= eye_depth_buffer && input < eye_depth_buffer + eye_color_buffer_size;
+-    if (!in_color && !in_depth) {
++void RightEyeDisabler::ReportEndFrame() {
++    if (!enabled)
+         return;
+-    }
+ 
+-    if (eye_candidate == Layout::Shared && !eye_window) {
+-        return;
+-    }
+-
+-    eye_read = true;
+-    if (layout != Layout::None) {
+-        layout = Layout::None;
+-        skipping = false;
+-        UpdateSkippedDraws();
+-    }
+-}
++    enable_for_frame = Settings::values.disable_right_eye_render.GetValue();
+ 
+-bool RightEyeDisabler::ShouldAllowFill(PAddr start, PAddr end) const {
+-    if (!skipping || layout == Layout::Split) {
+-        return true;
+-    }
+-    if (start == eye_color_buffer) {
+-        return end - start < eye_color_buffer_size;
++    if (display_tranfer_happened) {
++        top_screen_drawn = false;
++        top_screen_transfered = false;
++        top_screen_blocked = false;
++        cmd_queue_trigger_happened = false;
++        cmd_trigger_blocked = false;
++        display_tranfer_happened = false;
++        top_screen_buf = 0;
++    } else {
++        report_end_frame_pending = true;
+     }
+-
+-    return layout == Layout::Separate || start != eye_depth_buffer;
+ }
+-
+-void RightEyeDisabler::UpdateSkippedDraws() {
+-    gpu.impl->pica.SetSkippedDraws({
+-        .color_buffer = skipping ? eye_color_buffer : 0,
+-        .viewport_height = eye_viewport_height,
+-        .check_viewport_y = layout == Layout::Split,
+-        .viewport_y = eye_viewport_y,
+-    });
+-}
+-
+ } // namespace VideoCore
 diff --git a/src/video_core/right_eye_disabler.h b/src/video_core/right_eye_disabler.h
-index eeaa6729df035350795f5e24c1d7334da8ff0bb8..6b4d12ad63bb8f6defec8ff5d6e1850f4d3daef2 100644
+index b1d1c6022cee1fe1e80352906a933cff35389d8d..bf87c5d5bf8a341636b9841b198a95efc04ee52b 100644
 --- a/src/video_core/right_eye_disabler.h
 +++ b/src/video_core/right_eye_disabler.h
-@@ -13,7 +13,7 @@ class RightEyeDisabler {
+@@ -4,90 +4,39 @@
+ 
+ #pragma once
+ 
+-#include <array>
+ #include "common/common_types.h"
+ 
+-namespace Pica {
+-struct DisplayTransferConfig;
+-}
+-
+ namespace VideoCore {
+ class GPU;
+ 
+-/**
+- * Skips the rendering of the right eye, controlled by a setting.
+- *
+- * In stereoscopic mode games draw each eye into a render target and copy the image to the
+- * corresponding framebuffer with a display transfer. Many of them do so even with 3D disabled,
+- * and on emulator with a non 3D capable screen that causes a lot of GPU work to be lost.
+- *
+- * A transfer to a right eye framebuffer shows which target holds the right eye, in one of three
+- * layouts.
+- *
+- * Shared: both eyes are drawn into the same target, one after the other, and copied from the
+- * same place. The draws and fills to that target between the transfer to a left eye
+- * framebuffer and the next transfer to a right eye framebuffer are skipped. The target then
+- * still holds the left eye, which the right eye transfer copies.
+- *
+- * Separate: the right eye has a target of its own, never copied to a left eye framebuffer.
+- * Its draws and whole fills are skipped.
+- *
+- * Split: both eyes are in one large target, side by side, and copied from different places in it.
+- * The draws whose viewport lands in the right eye part are skipped. Fills are kept, as they
+- * cover both parts.
+- *
+- * Command lists are always processed, so the register state they set is kept.
+- */
+ class RightEyeDisabler {
  public:
-     RightEyeDisabler(GPU& gpu) : gpu{gpu} {}
+-    explicit RightEyeDisabler(GPU& gpu) : gpu{gpu} {}
+-
+-    void SetEnabled(bool enable);
+-
+-    /// Resets the state that what was guessed from the game and stops skipping.
+-    void Reset();
++    RightEyeDisabler(GPU& gpu) : gpu{gpu} {}
  
--    bool ShouldAllowCmdQueueTrigger(PAddr addr, u32 size);
+-    void OnTopScreenSwap(PAddr left, PAddr right);
 +    bool ShouldAllowCmdQueueTrigger(PAddr addr, u32 size, const u32* words = nullptr);
-     bool ShouldAllowDisplayTransfer(PAddr src_address, size_t size);
++    bool ShouldAllowDisplayTransfer(PAddr src_address, size_t size);
  
-     void ReportEndFrame();
+-    void OnDisplayTransfer(const Pica::DisplayTransferConfig& config);
++    void ReportEndFrame();
+ 
+-    void OnTextureCopy(PAddr input);
+-
+-    bool ShouldAllowFill(PAddr start, PAddr end) const;
++    void SetEnabled(bool enable) {
++        enabled = enable;
++    }
+ 
+ private:
+-    enum class Layout { None, Shared, Separate, Split };
+-
+-    void SetActive(bool enable);
+-    void ResetEye();
+-    void UpdateSkippedDraws();
+-
+-    GPU& gpu;
+-
+     bool enabled = true;
+-    bool active = false;
+-
+-    std::array<PAddr, 4> left_buffers{};
+-    std::array<PAddr, 4> right_buffers{};
+-    u32 left_next = 0;
+-    u32 right_next = 0;
++    // Enabled by ReportEndFrame() once the user setting has been read.
++    bool enable_for_frame = false;
+ 
+-    std::array<PAddr, 4> left_targets{};
+-    u32 left_target_next = 0;
+-    PAddr left_input = 0;
++    bool top_screen_drawn = false;
++    bool top_screen_transfered = false;
++    bool top_screen_blocked = false;
++    bool cmd_trigger_blocked = false;
++    PAddr top_screen_buf = 0;
+ 
+-    PAddr eye_input = 0;
+-    PAddr eye_color_buffer = 0;
+-    u32 eye_color_buffer_size = 0;
+-    PAddr eye_depth_buffer = 0;
+-    u32 eye_viewport_height = 0;
+-    s32 eye_viewport_y = 0;
++    bool cmd_queue_trigger_happened = false;
++    bool display_tranfer_happened = false;
++    bool report_end_frame_pending = false;
+ 
+-    Layout layout = Layout::None;
+-    Layout eye_candidate = Layout::None;
+-    bool eye_window = false;
+-    bool eye_read = false;
+-
+-    bool skipping = false;
++    GPU& gpu;
+ };
+ } // namespace VideoCore
 diff --git a/src/video_core/shader/generator/glsl_fs_shader_gen.cpp b/src/video_core/shader/generator/glsl_fs_shader_gen.cpp
 index 972a248ecc53b1c585f4d65eac652ee409ec557c..0c343aae5596d49b855fe98ed2e2e8f96c2ebef3 100644
 --- a/src/video_core/shader/generator/glsl_fs_shader_gen.cpp

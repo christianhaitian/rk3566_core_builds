@@ -1,0 +1,164 @@
+dArkOS: dynarmic (arm64): a coprocessor instruction with no handler raises UndefinedInstruction, not an assert
+
+From GammaOS 1.5.1's azahar-nano 1.0.9 (the GammaOS 1.5.1 source archive), ported onto
+1.13's tree (Azahar 2127.0.1 with azahar-patch-000..035).
+
+diff --git a/externals/dynarmic/src/dynarmic/backend/arm64/emit_arm64_a32_coprocessor.cpp b/externals/dynarmic/src/dynarmic/backend/arm64/emit_arm64_a32_coprocessor.cpp
+index 5115fbbb..8ba87bbe 100644
+--- a/externals/dynarmic/src/dynarmic/backend/arm64/emit_arm64_a32_coprocessor.cpp
++++ b/externals/dynarmic/src/dynarmic/backend/arm64/emit_arm64_a32_coprocessor.cpp
+@@ -10,8 +10,10 @@
+ #include "dynarmic/backend/arm64/emit_arm64.h"
+ #include "dynarmic/backend/arm64/emit_context.h"
+ #include "dynarmic/backend/arm64/reg_alloc.h"
++#include "dynarmic/interface/A32/config.h"
+ #include "dynarmic/interface/A32/coprocessor.h"
+ #include "dynarmic/ir/basic_block.h"
++#include "dynarmic/frontend/A32/a32_location_descriptor.h"
+ #include "dynarmic/ir/microinstruction.h"
+ #include "dynarmic/ir/opcodes.h"
+ 
+@@ -19,8 +21,25 @@ namespace Dynarmic::Backend::Arm64 {
+ 
+ using namespace oaknut::util;
+ 
+-static void EmitCoprocessorException() {
+-    ASSERT_FALSE("Should raise coproc exception here");
++// GammaOS: a coprocessor instruction with no handler raises UndefinedInstruction when the
++// block runs, like every other undefined encoding, instead of aborting the emitter. Blocks
++// compiled ahead of time from a stale warm-up list (a different version of the same title at
++// the same addresses) decode data as instructions and must not take the process down.
++static void EmitCoprocessorException(oaknut::CodeGenerator& code, EmitContext& ctx) {
++    ctx.reg_alloc.PrepareForCall();
++    if (ctx.conf.enable_cycle_counting) {
++        code.LDR(X1, SP, offsetof(StackLayout, cycles_to_run));
++        code.SUB(X1, X1, Xticks);
++        EmitRelocation(code, ctx, LinkTarget::AddTicks);
++    }
++    code.MOV(W1, A32::LocationDescriptor{ctx.block.Location()}.PC());
++    code.MOV(W2, static_cast<u32>(A32::Exception::UndefinedInstruction));
++    EmitRelocation(code, ctx, LinkTarget::ExceptionRaised);
++    if (ctx.conf.enable_cycle_counting) {
++        EmitRelocation(code, ctx, LinkTarget::GetTicksRemaining);
++        code.STR(X0, SP, offsetof(StackLayout, cycles_to_run));
++        code.MOV(Xticks, X0);
++    }
+ }
+ 
+ static void CallCoprocCallback(oaknut::CodeGenerator& code, EmitContext& ctx, A32::Coprocessor::Callback callback, IR::Inst* inst = nullptr, std::optional<Argument::copyable_reference> arg0 = {}, std::optional<Argument::copyable_reference> arg1 = {}) {
+@@ -51,13 +70,13 @@ void EmitIR<IR::Opcode::A32CoprocInternalOperation>(oaknut::CodeGenerator& code,
+ 
+     std::shared_ptr<A32::Coprocessor> coproc = ctx.conf.coprocessors[coproc_num];
+     if (!coproc) {
+-        EmitCoprocessorException();
++        EmitCoprocessorException(code, ctx);
+         return;
+     }
+ 
+     const auto action = coproc->CompileInternalOperation(two, opc1, CRd, CRn, CRm, opc2);
+     if (!action) {
+-        EmitCoprocessorException();
++        EmitCoprocessorException(code, ctx);
+         return;
+     }
+ 
+@@ -77,14 +96,14 @@ void EmitIR<IR::Opcode::A32CoprocSendOneWord>(oaknut::CodeGenerator& code, EmitC
+ 
+     std::shared_ptr<A32::Coprocessor> coproc = ctx.conf.coprocessors[coproc_num];
+     if (!coproc) {
+-        EmitCoprocessorException();
++        EmitCoprocessorException(code, ctx);
+         return;
+     }
+ 
+     const auto action = coproc->CompileSendOneWord(two, opc1, CRn, CRm, opc2);
+ 
+     if (std::holds_alternative<std::monostate>(action)) {
+-        EmitCoprocessorException();
++        EmitCoprocessorException(code, ctx);
+         return;
+     }
+ 
+@@ -118,14 +137,14 @@ void EmitIR<IR::Opcode::A32CoprocSendTwoWords>(oaknut::CodeGenerator& code, Emit
+ 
+     std::shared_ptr<A32::Coprocessor> coproc = ctx.conf.coprocessors[coproc_num];
+     if (!coproc) {
+-        EmitCoprocessorException();
++        EmitCoprocessorException(code, ctx);
+         return;
+     }
+ 
+     const auto action = coproc->CompileSendTwoWords(two, opc, CRm);
+ 
+     if (std::holds_alternative<std::monostate>(action)) {
+-        EmitCoprocessorException();
++        EmitCoprocessorException(code, ctx);
+         return;
+     }
+ 
+@@ -163,14 +182,14 @@ void EmitIR<IR::Opcode::A32CoprocGetOneWord>(oaknut::CodeGenerator& code, EmitCo
+ 
+     std::shared_ptr<A32::Coprocessor> coproc = ctx.conf.coprocessors[coproc_num];
+     if (!coproc) {
+-        EmitCoprocessorException();
++        EmitCoprocessorException(code, ctx);
+         return;
+     }
+ 
+     const auto action = coproc->CompileGetOneWord(two, opc1, CRn, CRm, opc2);
+ 
+     if (std::holds_alternative<std::monostate>(action)) {
+-        EmitCoprocessorException();
++        EmitCoprocessorException(code, ctx);
+         return;
+     }
+ 
+@@ -202,14 +221,14 @@ void EmitIR<IR::Opcode::A32CoprocGetTwoWords>(oaknut::CodeGenerator& code, EmitC
+ 
+     std::shared_ptr<A32::Coprocessor> coproc = ctx.conf.coprocessors[coproc_num];
+     if (!coproc) {
+-        EmitCoprocessorException();
++        EmitCoprocessorException(code, ctx);
+         return;
+     }
+ 
+     auto action = coproc->CompileGetTwoWords(two, opc, CRm);
+ 
+     if (std::holds_alternative<std::monostate>(action)) {
+-        EmitCoprocessorException();
++        EmitCoprocessorException(code, ctx);
+         return;
+     }
+ 
+@@ -252,13 +271,13 @@ void EmitIR<IR::Opcode::A32CoprocLoadWords>(oaknut::CodeGenerator& code, EmitCon
+ 
+     std::shared_ptr<A32::Coprocessor> coproc = ctx.conf.coprocessors[coproc_num];
+     if (!coproc) {
+-        EmitCoprocessorException();
++        EmitCoprocessorException(code, ctx);
+         return;
+     }
+ 
+     const auto action = coproc->CompileLoadWords(two, long_transfer, CRd, option);
+     if (!action) {
+-        EmitCoprocessorException();
++        EmitCoprocessorException(code, ctx);
+         return;
+     }
+ 
+@@ -283,13 +302,13 @@ void EmitIR<IR::Opcode::A32CoprocStoreWords>(oaknut::CodeGenerator& code, EmitCo
+ 
+     std::shared_ptr<A32::Coprocessor> coproc = ctx.conf.coprocessors[coproc_num];
+     if (!coproc) {
+-        EmitCoprocessorException();
++        EmitCoprocessorException(code, ctx);
+         return;
+     }
+ 
+     const auto action = coproc->CompileStoreWords(two, long_transfer, CRd, option);
+     if (!action) {
+-        EmitCoprocessorException();
++        EmitCoprocessorException(code, ctx);
+         return;
+     }
+ 

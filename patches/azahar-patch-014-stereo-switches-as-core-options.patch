@@ -22,6 +22,8 @@ right eye target it learned, which is then drawn and copied again.
 
 Rebased onto Azahar 2127.0.1 for dArkOS 1.13 (2026-11-26, a git rebase of the series; conflicts resolved by hand).
 
+Ported to Azahar 2127.1.1 for dArkOS 1.14 (2026-12-17): the same change, only its @@ line numbers moved: core_settings.cpp lost 6 lines above it (upstream's Anime4K on Vulkan, 47c17af09).
+
 diff --git a/src/citra_libretro/citra_libretro.cpp b/src/citra_libretro/citra_libretro.cpp
 index 24759cea0e8ddbcac18d6361ffe3f80be6443e31..1f1c1f9b253cb8a439236f24b57745e1b0045825 100644
 --- a/src/citra_libretro/citra_libretro.cpp
@@ -152,7 +154,7 @@ index a52bd8436016145793e322c38225613478b05b7b..3ad9aa32cb9a83b101085b2c992e3e0a
      {
          config::graphics::use_disk_shader_cache,
          "Hardware Shader Cache",
-@@ -1002,6 +1048,57 @@ static Settings::GraphicsAPI GetGraphicsAPI(const std::string& name) {
+@@ -996,6 +1042,57 @@ static Settings::GraphicsAPI GetGraphicsAPI(const std::string& name) {
      return LibRetro::GetPreferredRenderer();
  }
  
@@ -210,7 +212,7 @@ index a52bd8436016145793e322c38225613478b05b7b..3ad9aa32cb9a83b101085b2c992e3e0a
  static void ParseGraphicsOptions(void) {
      Settings::values.graphics_api =
          GetGraphicsAPI(LibRetro::FetchVariable(config::graphics::graphics_api, "auto"));
-@@ -1043,6 +1140,8 @@ static void ParseGraphicsOptions(void) {
+@@ -1037,6 +1134,8 @@ static void ParseGraphicsOptions(void) {
      Settings::values.gammaos_hw_scissor = true;
      Settings::values.gammaos_jit_warmup = true;
  

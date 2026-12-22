@@ -1,0 +1,123 @@
+dArkOS: native execution as a core option: Native CPU Execution (NCE), Enabled / Disabled
+
+A libretro core option for azahar-patch-049's native execution, in the CPU category, so it can be
+switched in RetroArch's Core Options (and per game with RetroArch's per-game overrides, which are
+plain core option values): Enabled (the default) or Disabled (the recompiler always). Anything
+but "disabled" reads as Enabled (test builds of 2026-12-18 had an "auto" value). The value goes
+to Settings::values.gammaos_nce when the core options are read (ParseCoreOptions, before the game
+loads and again when an option changes) and is used when a game starts (native execution is set
+up for each new guest memory, Native::Start), so a change takes effect at the next start of the
+game.
+
+What decides, the first that does: the environment variable sys_gammaos_azahar_nano_nce=0/1 (for
+tests, as before); the option at Disabled; then the environment variable
+persist_gammaos_azahar_nano_nce=0 (off; unset: on). The log line "native: off (core option), the
+recompiler runs the guest" (or the variable's name) says which one turned it off. No title is off
+by itself: the Luigi's Mansion remake's black screen is the async GPU's (049, 054).
+
+diff --git a/src/citra_libretro/core_settings.cpp b/src/citra_libretro/core_settings.cpp
+index ec444d432d3f6b8aa76be8a3bc7b85663fee2de3..bc9358d9c0dfbb5eabdc45daa66552c5ed38c2fc 100644
+--- a/src/citra_libretro/core_settings.cpp
++++ b/src/citra_libretro/core_settings.cpp
+@@ -44,6 +44,8 @@ namespace cpu {
+ static constexpr const char* use_cpu_jit = citra_setting(BaseKeys::use_cpu_jit);
+ static constexpr const char* use_fastinterp = citra_setting(BaseKeys::use_fastinterp);
+ static constexpr const char* cpu_clock_percentage = citra_setting(BaseKeys::cpu_clock_percentage);
++// dArkOS: native execution (GammaOS's persist.gammaos.azahar_nano.nce)
++static constexpr const char* nce = "citra_nce";
+ } // namespace cpu
+ 
+ namespace system {
+@@ -155,6 +157,23 @@ static constexpr retro_core_option_v2_category option_categories[] = {
+ 
+ static constexpr retro_core_option_v2_definition option_definitions[] = {
+     // CPU Category
++    {
++        config::cpu::nce,
++        "Native CPU Execution (NCE)",
++        "Native CPU Execution (NCE)",
++        "Run the 3DS's CPU code directly on the RG52 Mini's CPU instead of recompiling it: "
++        "faster, and easier on the battery. Disabled: the recompiler always. Takes effect at "
++        "the next start of the game. Needs the RG52 Mini kernel's NCE support, otherwise the "
++        "recompiler runs.",
++        nullptr,
++        config::category::cpu,
++        {
++            { config::enabled, "Enabled" },
++            { config::disabled, "Disabled" },
++            { nullptr, nullptr }
++        },
++        config::enabled
++    },
+ #ifndef IOS
+     {
+         config::cpu::use_cpu_jit,
+@@ -928,6 +947,11 @@ void RegisterCoreOptions(void) {
+ }
+ 
+ static void ParseCpuOptions(void) {
++    // dArkOS: native execution, read when the game starts (an environment variable
++    // sys_gammaos_azahar_nano_nce=0/1 still decides over it, for tests). Anything but
++    // "disabled" is Enabled: test builds of 2026-12-18 had an "auto" value.
++    Settings::values.gammaos_nce =
++        LibRetro::FetchVariable(config::cpu::nce, config::enabled) == config::disabled ? 0 : 1;
+     Settings::values.use_cpu_jit =
+ #ifdef IOS
+         false;
+diff --git a/src/common/settings.h b/src/common/settings.h
+index ed003748b1e86512a726b85e9ee9647dc3fc0e52..3eb3b9cfaa111f0dc320041d56ecadcb07707378 100644
+--- a/src/common/settings.h
++++ b/src/common/settings.h
+@@ -673,6 +673,9 @@ struct Values {
+     // Read at every display transfer and cache flush, so a change applies at once.
+     std::atomic<int> gammaos_stereo_skip{-1};
+     std::atomic<int> gammaos_async_gpu_flush_lag{-1};
++    // dArkOS: the libretro core option for native execution (azahar-patch-052): 1 Enabled,
++    // 0 Disabled. Read when a game starts (Core::Native, native_link.cpp: Wanted).
++    std::atomic<int> gammaos_nce{1};
+     SwitchableSetting<SecondaryDisplayLayout> secondary_display_layout{
+         SecondaryDisplayLayout::OppositeScreenOnly, Keys::secondary_display_layout};
+     SwitchableSetting<std::vector<LayoutOption>> layouts_to_cycle{
+diff --git a/src/core/arm/native/native_link.cpp b/src/core/arm/native/native_link.cpp
+index 708a1e9b3ebfa5bfaea57bd5fe56d2744e25e30b..e0179260056a850c15dbf61ab3812c65cc45a178 100644
+--- a/src/core/arm/native/native_link.cpp
++++ b/src/core/arm/native/native_link.cpp
+@@ -26,6 +26,7 @@
+ 
+ #include "common/gammaos_ledger.h"
+ #include "common/logging/log.h"
++#include "common/settings.h"
+ #include "core/arm/native/native_link.h"
+ #include "core/memory.h"
+ 
+@@ -1072,17 +1073,25 @@ bool g_mutexes_stale = true;
+ /// (what decided the last time Wanted() said no, for the log)
+ const char* g_unwanted_by = "";
+ 
+-/// On unless switched off: sys.gammaos.azahar_nano.nce decides when set (1 on, 0 off; on
+-/// Linux the environment variable sys_gammaos_azahar_nano_nce), then
+-/// persist.gammaos.azahar_nano.nce (0 off). (dArkOS: no title is off by itself. The Luigi's
+-/// Mansion remake's black screen, first seen with native execution, is the async GPU's in
+-/// mode 3, not native execution's: gammaosnext, 2026-12-18; azahar-patch-053.)
++/// Whether the game that starts runs natively; the first of these that decides:
++/// 1. sys.gammaos.azahar_nano.nce when set (1 on, 0 off; on Linux the environment variable
++///    sys_gammaos_azahar_nano_nce), for tests;
++/// 2. dArkOS: the libretro core option "Native CPU Execution (NCE)" at Disabled (Settings
++///    gammaos_nce, azahar-patch-052; a RetroArch per-game override is the option too);
++/// 3. persist.gammaos.azahar_nano.nce (0 off; unset: on).
++/// (No title is off by itself. The Luigi's Mansion remake's black screen, first seen with native
++/// execution, is the async GPU's in mode 3, not native execution's: gammaosnext, 2026-12-18;
++/// azahar-patch-053.)
+ bool Wanted() {
+     const std::string asked = Property("sys.gammaos.azahar_nano.nce");
+     if (!asked.empty()) {
+         g_unwanted_by = " (sys_gammaos_azahar_nano_nce=0)";
+         return asked != "0";
+     }
++    if (Settings::values.gammaos_nce.load() == 0) {
++        g_unwanted_by = " (core option)";
++        return false;
++    }
+     g_unwanted_by = " (persist_gammaos_azahar_nano_nce=0)";
+     return Property("persist.gammaos.azahar_nano.nce") != "0";
+ }

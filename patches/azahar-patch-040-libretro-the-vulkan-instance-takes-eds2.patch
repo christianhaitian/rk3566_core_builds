@@ -1,0 +1,109 @@
+dArkOS: libretro: the Vulkan Instance takes EDS2, EDS3 and dynamic vertex input only when the negotiated device has them
+
+Ours (2026-12-16): the Instance (GammaOS's code, patch 000) turned EDS2, EDS3 and dynamic vertex
+input on by what the physical device offers, but under RetroArch the device is created by
+libretro_vk.cpp's CreateVulkanDevice with its own shorter extension list, so their function
+pointers stayed null: with malisx2 0.7.1 offering EDS3, Super Mario 3D Land and Luigi's Mansion
+jumped to address 0. The negotiated device's extensions are now handed to the Instance.
+
+Ported to Azahar 2127.1.1 for dArkOS 1.14 (2026-12-17): the same change, only its @@ line numbers moved: libretro_vk.cpp's CreateVulkanDevice gained 85 lines above it (upstream's device features, aee5fcfcf).
+
+diff --git a/src/citra_libretro/libretro_vk.cpp b/src/citra_libretro/libretro_vk.cpp
+index 0a4c66eb..3532960e 100644
+--- a/src/citra_libretro/libretro_vk.cpp
++++ b/src/citra_libretro/libretro_vk.cpp
+@@ -283,6 +283,8 @@ bool CreateVulkanDevice(struct retro_vulkan_context* context, VkInstance instanc
+         LOG_CRITICAL(Render_Vulkan, "vkCreateDevice failed: {}", static_cast<int>(result));
+         return false;
+     }
++    // dArkOS: the Instance takes optional extensions only from this list (vk_instance.h)
++    Vulkan::SetLibretroDeviceExtensions({enabled_exts.begin(), enabled_exts.end()});
+ 
+     // Get the queue
+     PFN_vkGetDeviceQueue vkGetDeviceQueue =
+diff --git a/src/video_core/renderer_vulkan/vk_instance.cpp b/src/video_core/renderer_vulkan/vk_instance.cpp
+index 0a604670..4f1407f7 100644
+--- a/src/video_core/renderer_vulkan/vk_instance.cpp
++++ b/src/video_core/renderer_vulkan/vk_instance.cpp
+@@ -19,6 +19,16 @@
+ 
+ namespace Vulkan {
+ 
++#ifdef HAVE_LIBRETRO
++namespace {
++std::vector<std::string> g_libretro_device_extensions;
++} // Anonymous namespace
++
++void SetLibretroDeviceExtensions(std::vector<std::string> extensions) {
++    g_libretro_device_extensions = std::move(extensions);
++}
++#endif
++
+ namespace {
+ 
+ vk::Format MakeFormat(VideoCore::PixelFormat format) {
+@@ -499,13 +509,29 @@ bool Instance::CreateDevice() {
+         want_more_dynamic && propOn("persist.gammaos.azahar_nano.mali_dyn_blend", true);
+     const bool want_dyn_vi =
+         want_more_dynamic && propOn("persist.gammaos.azahar_nano.mali_dyn_vi", false);
+-    const bool has_eds2 = add_extension(VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME,
+-                                        !want_dyn_blend, "it is only used on Arm drivers");
+-    const bool has_eds3 = add_extension(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME,
+-                                        !want_dyn_blend, "it is only used on Arm drivers");
+-    const bool has_vertex_input_dynamic =
+-        add_extension(VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME, !want_dyn_vi,
+-                      "it is only used on Arm drivers");
++    // dArkOS: under RetroArch only what the negotiated device was created with (see
++    // SetLibretroDeviceExtensions): malisx2 0.7.1 offers extended_dynamic_state3 on the Mali-G52,
++    // the device had no such extension, and the first vkCmdSetColorBlendEnableEXT jumped to 0.
++    const auto on_device = [&](std::string_view extension) {
++#ifdef HAVE_LIBRETRO
++        return std::find(g_libretro_device_extensions.begin(), g_libretro_device_extensions.end(),
++                         extension) != g_libretro_device_extensions.end();
++#else
++        return true;
++#endif
++    };
++    const bool has_eds2 = add_extension(
++        VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME,
++        !want_dyn_blend || !on_device(VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME),
++        "it is only used on Arm drivers, and only on a device created with it");
++    const bool has_eds3 = add_extension(
++        VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME,
++        !want_dyn_blend || !on_device(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME),
++        "it is only used on Arm drivers, and only on a device created with it");
++    const bool has_vertex_input_dynamic = add_extension(
++        VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME,
++        !want_dyn_vi || !on_device(VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME),
++        "it is only used on Arm drivers, and only on a device created with it");
+     const bool has_custom_border_color =
+         add_extension(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME, is_qualcomm,
+                       "it is broken on most Qualcomm driver versions");
+diff --git a/src/video_core/renderer_vulkan/vk_instance.h b/src/video_core/renderer_vulkan/vk_instance.h
+index 8032afdc..7b37d93d 100644
+--- a/src/video_core/renderer_vulkan/vk_instance.h
++++ b/src/video_core/renderer_vulkan/vk_instance.h
+@@ -7,6 +7,8 @@
+ #include "common/settings.h"
+ 
+ #include <span>
++#include <string>
++#include <vector>
+ 
+ #include "video_core/pica/regs_pipeline.h"
+ #include "video_core/rasterizer_cache/pixel_format.h"
+@@ -38,6 +40,14 @@ struct FormatTraits {
+     auto operator<=>(const FormatTraits&) const = default;
+ };
+ 
++#ifdef HAVE_LIBRETRO
++/// dArkOS: under RetroArch the device is created in the libretro negotiation (citra_libretro's
++/// CreateVulkanDevice), with its own list of extensions; that list is handed over here so the
++/// Instance takes the extended dynamic state 2 and 3 and dynamic vertex input only when the
++/// device really has them (their function pointers are null otherwise).
++void SetLibretroDeviceExtensions(std::vector<std::string> extensions);
++#endif
++
+ class Instance {
+ public:
+     struct NoInit {};

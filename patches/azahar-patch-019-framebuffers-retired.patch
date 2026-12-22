@@ -15,6 +15,8 @@ once the GPU has finished the tick.
 
 Rebased onto Azahar 2127.0.1 for dArkOS 1.13 (2026-11-26, a git rebase of the series; conflicts resolved by hand).
 
+Ported to Azahar 2127.1.1 for dArkOS 1.14 (2026-12-17): the same change, only its @@ line numbers moved: vk_texture_runtime.h gained 6 lines above it (upstream's GetResourceRecycleTick, 4a075e420).
+
 diff --git a/src/video_core/renderer_vulkan/vk_texture_runtime.cpp b/src/video_core/renderer_vulkan/vk_texture_runtime.cpp
 index 88e0b579236f55a8a0f403354cf199def51368a1..c06dc7c407e675b61f5ff9abff77c9d5d97f563a 100644
 --- a/src/video_core/renderer_vulkan/vk_texture_runtime.cpp
@@ -75,7 +77,7 @@ diff --git a/src/video_core/renderer_vulkan/vk_texture_runtime.h b/src/video_cor
 index 3d85fe2a4aa8306089443be239cf6638092dd368..68bd862c89d2f344bb7c234b157ebe69d59de538 100644
 --- a/src/video_core/renderer_vulkan/vk_texture_runtime.h
 +++ b/src/video_core/renderer_vulkan/vk_texture_runtime.h
-@@ -145,6 +145,10 @@ public:
+@@ -151,6 +151,10 @@ public:
  
      /// GammaOS: keeps an image a surface replaced alive until the GPU is done with it.
      void Retire(Handle&& handle);
@@ -86,7 +88,7 @@ index 3d85fe2a4aa8306089443be239cf6638092dd368..68bd862c89d2f344bb7c234b157ebe69
  
      /// GammaOS: surfaces at this address needed storage usage before (see Surface::EnsureStorage);
      /// the next ones created there get it up front instead of being recreated.
-@@ -197,6 +201,11 @@ private:
+@@ -203,6 +207,11 @@ private:
          Handle handle;
      };
      std::vector<RetiredHandle> retired; ///< GammaOS: see Retire
@@ -98,7 +100,7 @@ index 3d85fe2a4aa8306089443be239cf6638092dd368..68bd862c89d2f344bb7c234b157ebe69
      std::unordered_set<PAddr> storage_addrs; ///< GammaOS: see NeedsStorageAt
      BlitHelper blit_helper;
      StreamBuffer upload_buffer;
-@@ -338,6 +347,7 @@ public:
+@@ -344,6 +353,7 @@ public:
  
      Framebuffer(Framebuffer&& other) noexcept
          : VideoCore::FramebufferParams(std::move(other)), instance(other.instance),
@@ -106,7 +108,7 @@ index 3d85fe2a4aa8306089443be239cf6638092dd368..68bd862c89d2f344bb7c234b157ebe69
            images(std::exchange(other.images, {})),
            image_views(std::exchange(other.image_views, {})),
            framebuffer(std::exchange(other.framebuffer, VK_NULL_HANDLE)),
-@@ -352,6 +362,7 @@ public:
+@@ -358,6 +368,7 @@ public:
  
      Framebuffer& operator=(Framebuffer&& other) noexcept {
          VideoCore::FramebufferParams::operator=(std::move(other));
@@ -114,7 +116,7 @@ index 3d85fe2a4aa8306089443be239cf6638092dd368..68bd862c89d2f344bb7c234b157ebe69
          images = std::exchange(other.images, {});
          image_views = std::exchange(other.image_views, {});
          framebuffer = std::exchange(other.framebuffer, VK_NULL_HANDLE);
-@@ -410,6 +421,7 @@ public:
+@@ -416,6 +427,7 @@ public:
  
  private:
      const Instance& instance;

@@ -1,0 +1,286 @@
+dArkOS: async GPU mode 3: list interrupts the submit-time scan does not find
+
+From GammaOS's azahar-nano (video_core/gpu.cpp; in their 1.0.9 of the GammaOS 1.5.1 sources
+already, 7f5654a7, but not in this tree: its async GPU is an earlier state of theirs), ported
+to this tree. Goes on top of 060 (the same places in gpu.cpp).
+
+The problem: mode 3 tells the guest a command list is done when it is submitted, as often as a
+scan of the list finds interrupt requests in it. The scan misses interrupts whose compare value
+an earlier list set, and those of lists the list calls. Such an interrupt reaches the game only
+when the worker gets there. Meanwhile an idle guest lets the emulated clock skip ahead, so the
+interrupt comes late in emulated time.
+
+Learned interrupts (GPU::Async::learned_p3d, GPU::Execute):
+- The worker counts the P3D interrupts a list raises while it runs (t_walker_p3d) and keeps the
+  count by the list's address and length.
+- The next time the same list is submitted, it is told done as often as the more of the scan
+  and that count says.
+- When its job ends, credits it did not use are taken back, so the count can not drift.
+- GammaOS's comment: Luigi's Mansion: Dark Moon's opening cutscene, 18 such interrupts a frame,
+  up to 14 ms late in emulated time.
+- sys_gammaos_azahar_nano_learn_irq=0 (the environment) turns it off. On by default, as theirs.
+
+Owed wait (GPU::Async::owed_lists, GPU::AsyncWaitProgress):
+- A list told nothing at submit raises its interrupt only from the worker. While such a list
+  is still to run, the idle run loop waits for the worker instead of letting the clock skip.
+- GammaOS's comment: Dark Moon's cutscene, about one such list a frame; a native run of the
+  guest skipped past it, and the frames whose threads hand over through it took a second
+  refresh.
+- sys_gammaos_azahar_nano_owed_wait=0 turns it off. On by default, as theirs.
+- The progress wait (Async::WaitProgress) now looks every 2 ms, as theirs does: an interrupt
+  the worker raises in the middle of a list wakes nobody, and the wait would otherwise end only
+  with the list. This also holds for mode 2.
+
+Log lines (ours, for A/B tests): the state of each switch once; "learned list interrupts: N
+lists told done more often than their scan found so far" every 4096 such lists; "owed wait: N
+waits for a list without credit so far, X ms each" every 1024 waits.
+
+Not taken from GammaOS here: the eager hold, which uses the same list key to charge a list its
+emulated GPU time (it needs their host lag source); the guard for a worker parked on a list
+that triggers itself (this tree's worker does not park); their list timeline statistics.
+
+A note for tests: this tree's comment in AsyncWaitProgress says a wait for the worker's current
+job in the idle run loop cost Kirby: Planet Robobot 7 ms a frame when it was made for every
+list. The owed wait is made only for lists told nothing at submit.
+
+No state format change.
+
+Checked on the console (2026-12-20; RG52 Mini, malisx2, NCE, from the owner's states; a build
+with 060, 061, 062 and 066 and the stats patch):
+- The Luigi's Mansion remake, 60 fps limit, 15 s from 25 s after the load: 59.7 and 59.7
+  frames a second with this patch's switches on, 55.7 with both off, 56.7 with 061's off as
+  well. In fast forward: 82.5 against 78.5 with 061's and 062's off.
+- Castlevania: Mirror of Fate 59.4 (59.6 against 59.5 in fast forward: the GPU is its limit),
+  Super Mario 3D Land 60.0 (119.2 against 118.2), Sonic Generations 59.8, Sonic Lost World
+  60.0: as without the patch.
+- Luigi's Mansion 2's title screen, where the GPU is the limit (92-95 %): 12.4 emulated
+  refreshes a second against 17.9 with both switches off, at the same 6.0-6.2 game frames a
+  second. The game now takes two refreshes a frame instead of three, as on the console, and
+  the emulated time slows down instead. Either switch alone does it (12.4 with owed_wait=0,
+  12.1 with learn_irq=0). GammaOS has 24 % on that screen on this console and covers it with
+  its frame skip (51-57 %).
+- Three saves and loads in play, in Castlevania and in the remake: the game goes on after
+  each.
+
+diff -ruN a/src/video_core/gpu.cpp b/src/video_core/gpu.cpp
+--- a/src/video_core/gpu.cpp	2026-12-19 22:52:17.895602374 +0300
++++ b/src/video_core/gpu.cpp	2026-12-19 22:52:17.931602374 +0300
+@@ -19,6 +19,7 @@
+ #include <deque>
+ #include <mutex>
+ #include <thread>
++#include <unordered_map>
+ #include <vector>
+ #include "common/archives.h"
+ #include "common/gammaos_tweak.h"
+@@ -122,6 +123,29 @@
+ thread_local bool t_draw_stage = false;
+ // Diagnostics: P3D interrupts the worker raised (credited or not), per thread.
+ thread_local u32 t_worker_p3d = 0;
++// P3D interrupts the list walker raised itself (before the draw stage hands them on), so that
++// a list's own count is known when its job ends (see GPU::Async::learned_p3d).
++thread_local u32 t_walker_p3d = 0;
++
++// sys.gammaos.azahar_nano.learn_irq=0: lists are told done only as often as the submit-time
++// scan finds (as before), for comparison.
++bool LearnIrqOn() {
++    static const bool on = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("sys.gammaos.azahar_nano.learn_irq", v);
++        const bool learn = v[0] != '0';
++        LOG_INFO(HW_GPU, "learned list interrupts: {}",
++                 learn ? "on" : "off (sys_gammaos_azahar_nano_learn_irq=0)");
++        return learn;
++    }();
++    return on;
++}
++
++// A command list in learned_p3d: its place in memory and its length (GammaOS's
++// HostGpuLag::ListKey).
++u32 LearnedKey(PAddr addr, u32 size) {
++    return ((addr >> 3) ^ (size << 11) ^ (size >> 5)) | 1u;
++}
+ 
+ constexpr std::array<u32, 16> kMaskBytes = {
+     0x00000000, 0x000000FF, 0x0000FF00, 0x0000FFFF, 0x00FF0000, 0x00FF00FF, 0x00FFFF00, 0x00FFFFFF,
+@@ -194,6 +218,20 @@
+         u32 size;
+     };
+     std::deque<Hold> holds;
++    // Learned early completions (from GammaOS's azahar-nano): the number of P3D interrupts the
++    // worker raised for a command list the last time it ran, by the list's place in memory and
++    // length. The submit-time scan of a list misses interrupts whose compare value an earlier
++    // list set, or that come from lists it calls; those reached the game only when the worker
++    // got there (GammaOS: Luigi's Mansion: Dark Moon's opening cutscene, 18 such interrupts a
++    // frame, up to 14 ms late in emulated time). A list is told done as often as the more of
++    // the two says; when its job ends, credits it did not use are taken back so the count can
++    // not drift.
++    std::mutex learned_mutex;
++    std::unordered_map<u32, u32> learned_p3d;
++    // Command lists submitted without a credit (no interrupt told at submit, so only the worker
++    // raises theirs) and not yet run: while there are any, an idle guest may be waiting for one
++    // of their interrupts, and the clock is not let run ahead of it (AsyncWaitProgress).
++    std::atomic<int> owed_lists{0};
+     // Image pacing (emulation thread only; from GammaOS's azahar-nano): told done at once, a
+     // game that draws faster than the display copies a second image to the top screen before
+     // the display has shown the first, and then does all of a frame's work twice a refresh
+@@ -261,10 +299,13 @@
+     void WaitProgress() {
+         const u64 seen = done.load(std::memory_order_acquire);
+         std::unique_lock lock{mutex};
+-        idle_cv.wait(lock, [&] {
+-            return (jobs.empty() && !busy) || done.load(std::memory_order_acquire) != seen ||
+-                   interrupt_count.load(std::memory_order_acquire) != 0;
+-        });
++        // (an interrupt the worker raises in the middle of a job wakes nobody: looked for every
++        // 2 ms, as GammaOS's wait does, so that the owed wait ends when the interrupt is there
++        // and not at the end of the list)
++        while (!((jobs.empty() && !busy) || done.load(std::memory_order_acquire) != seen ||
++                 interrupt_count.load(std::memory_order_acquire) != 0)) {
++            idle_cv.wait_for(lock, std::chrono::milliseconds(2));
++        }
+     }
+ 
+     u64 Enqueue(std::function<void()> job) {
+@@ -421,10 +462,42 @@
+     // Mode 3: the guest already has the interrupts of everything queued, so an idle run loop
+     // is a real idle (the clock may skip ahead); waiting for the worker's current job here
+     // cost Kirby 7 ms a frame (an idle after every SleepThread storm, each up to a list long).
++    // From GammaOS (owed wait): a list submitted without a credit raises its interrupt only
++    // from the worker: while one is still to run, the idle guest may be waiting for that very
++    // interrupt, and letting the clock skip ahead would hand it over late in emulated time
++    // (GammaOS: Luigi's Mansion: Dark Moon's cutscene, about one such list a frame: a native
++    // run of the guest, faster per host millisecond than the recompiler, skipped past it, and
++    // the frames whose threads hand over through it took a second refresh).
++    // sys.gammaos.azahar_nano.owed_wait=0: the clock skips ahead as before.
+     if (async->eager) {
+-        const bool delivered = async->Deliver() != 0;
++        static const bool owed_wait = [] {
++            char v[PROP_VALUE_MAX] = {};
++            __system_property_get("sys.gammaos.azahar_nano.owed_wait", v);
++            const bool on = v[0] != '0';
++            LOG_INFO(HW_GPU, "owed wait: {}",
++                     on ? "on" : "off (sys_gammaos_azahar_nano_owed_wait=0)");
++            return on;
++        }();
++        std::size_t delivered = async->Deliver();
++        if (owed_wait && delivered == 0 &&
++            async->owed_lists.load(std::memory_order_acquire) > 0) {
++            const auto begin = std::chrono::steady_clock::now();
++            do {
++                async->WaitProgress();
++                delivered = async->Deliver();
++            } while (delivered == 0 && async->owed_lists.load(std::memory_order_acquire) > 0);
++            static u64 waits = 0, waited_ns = 0;
++            waited_ns += static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                                              std::chrono::steady_clock::now() - begin)
++                                              .count());
++            if ((++waits & 0x3FF) == 0) {
++                LOG_INFO(HW_GPU,
++                         "owed wait: {} waits for a list without credit so far, {:.2f} ms each",
++                         waits, static_cast<double>(waited_ns) / 1e6 / waits);
++            }
++        }
+         ReleaseHolds(false);
+-        return delivered;
++        return delivered != 0;
+     }
+     if (async->pending.load(std::memory_order_acquire) != 0) {
+         if (async->mode >= 2) {
+@@ -1285,6 +1358,9 @@
+         async->deliver = handler;
+         Async* a = async.get();
+         impl->signal_interrupt = [this, a, handler](Service::GSP::InterruptId id, u64 delay) {
++            if (t_gpu_worker && !t_draw_stage && id == Service::GSP::InterruptId::P3D) {
++                t_walker_p3d++;
++            }
+             if (t_gpu_worker) {
+                 // GPU worker split: a list's interrupt is complete when the draw stage has run
+                 // the draws before it, so the walker hands it down the draw queue.
+@@ -1415,12 +1491,35 @@
+         const u32 paddr = VirtualToPhysicalAddress(params.address, params.size).value_or(0);
+         const u32 size = params.size;
+         CmdListCopy copy{};
++        u32 told = 0;
+         if (async->eager) {
+             auto& sh = async->shadow->internal.pipeline.command_buffer;
+             sh.addr[0].Assign(paddr >> 3);
+             sh.size[0].Assign(size >> 3);
+             u32 irqs = 0;
+             copy = CopyCmdList(paddr, size, irqs);
++            if (LearnIrqOn()) {
++                u32 learned = 0;
++                {
++                    std::scoped_lock lock{async->learned_mutex};
++                    const auto it = async->learned_p3d.find(LearnedKey(paddr, size));
++                    if (it != async->learned_p3d.end()) {
++                        learned = it->second;
++                    }
++                }
++                if (learned > irqs) {
++                    static u64 lists = 0, more = 0;
++                    more += learned - irqs;
++                    if ((++lists & 0xFFF) == 0) {
++                        LOG_INFO(HW_GPU,
++                                 "learned list interrupts: {} lists told done more often than "
++                                 "their scan found so far, {} interrupts more in all",
++                                 lists, more);
++                    }
++                    irqs = learned;
++                }
++            }
++            told = irqs;
+             EagerSignal(Service::GSP::InterruptId::P3D, irqs);
+             if (GxLogOn()) {
+                 if (copy.words.size() <= 16) {
+@@ -1441,7 +1540,12 @@
+             }
+         }
+         auto held = std::make_shared<CmdListCopy>(std::move(copy));
+-        async->Enqueue([this, paddr, size, held] {
++        const bool learn = async->eager && LearnIrqOn();
++        const bool owes = async->eager && told == 0;
++        if (owes) {
++            async->owed_lists.fetch_add(1, std::memory_order_acq_rel);
++        }
++        async->Enqueue([this, paddr, size, held, told, learn, owes] {
+             auto& cmdbuffer = impl->pica.regs.internal.pipeline.command_buffer;
+             cmdbuffer.addr[0].Assign(paddr >> 3);
+             cmdbuffer.size[0].Assign(size >> 3);
+@@ -1449,10 +1553,36 @@
+             impl->cmd_copy = held.get();
+             GammaSnapshot::t_active = &held->data;
+             GammaSnapshot::t_owner = held;
++            const u32 walked_before = t_walker_p3d;
+             SubmitCmdList(0);
++            if (learn) {
++                const u32 raised = t_walker_p3d - walked_before;
++                {
++                    std::scoped_lock lock{async->learned_mutex};
++                    async->learned_p3d[LearnedKey(paddr, size)] = raised;
++                }
++                if (raised < told) {
++                    // (told done more often than it ran: the spare credits go)
++                    auto& c =
++                        async->credit[static_cast<std::size_t>(Service::GSP::InterruptId::P3D)];
++                    int have = c.load(std::memory_order_acquire);
++                    int take = static_cast<int>(told - raised);
++                    while (take > 0 && have > 0) {
++                        const int now_take = std::min(take, have);
++                        if (c.compare_exchange_weak(have, have - now_take,
++                                                    std::memory_order_acq_rel)) {
++                            take -= now_take;
++                            have -= now_take;
++                        }
++                    }
++                }
++            }
+             GammaSnapshot::t_active = nullptr;
+             GammaSnapshot::t_owner.reset();
+             impl->cmd_copy = nullptr;
++            if (owes) {
++                async->owed_lists.fetch_sub(1, std::memory_order_acq_rel);
++            }
+         });
+         return ResultSuccess;
+     }

@@ -1,0 +1,179 @@
+From: dArkOS RG52 Mini port
+Subject: Save states from an Azahar release that saves other data are refused at the load
+
+On top of 049-052 and 054. Patch 005 let a state from any revision load (2126.1.2
+and 2126.2 saved the same data). Azahar adds members to saved classes without class versions,
+and 2127.0 added many: the HLE DSP's delay/reverb effects and sleep state, the GSP's right
+waiters and deferred switches, the rewritten CSND, FS's program and product info and game card
+path, HTTP's open contexts, MCU's battery pattern, PTM's charger state. A state from 2126.2
+(dArkOS before 1.13) or older is read misaligned from the first of those on, with no error at
+the load. The timing queue at the start of the archive is read right, the kernel after the
+services is not, and the first thread wake-up event (within milliseconds) finds no thread in the
+wake-up table: std::out_of_range "unordered_map::at", RetroArch aborts (Super Mario 3D Land's
+states of 07.11 and 26.11, with the native CPU and the recompiler alike). States of 2127.0.1
+(1.13) load on 2127.1.1: their serialization code is the same.
+
+Upstream's libretro core loads only a state of its own revision; its other frontends only one of
+their own release (the header's build version). Our builds write no release ("0") in every
+state, so the revision tells: a state loads when its revision is this core's or one checked to
+save the same data (2127.0.1 fd4c9abd, 2127.1.1 5f885223); any other is refused with an error
+in the log ("Save state made by Azahar <build> (revision ...), which saves other data than this
+core (...): not loaded"). The check reads only the header, before anything is torn down, and
+retro_unserialize makes it first, so RetroArch reports the failure and the game goes on, also
+while the shader cache loads (where the load itself is deferred and its result unseen). The slot
+states' validation (ValidateSaveState) marks such a state as another build's as well.
+
+When the core moves to a new Azahar release, compare the serialization code of the two releases
+and keep the old revisions in the list only if nothing saved changed.
+
+Checked on the console (2026-12-19): Super Mario 3D Land's states of 2127.0.1, 2126.2 and an older
+build loaded in turn into one session: the 2127.0.1 one loads, the 2126.2 one is refused ("Failed
+to load state" in RetroArch), and the game goes on after each of the three.
+
+diff -ruN a/src/citra_libretro/citra_libretro.cpp b/src/citra_libretro/citra_libretro.cpp
+--- a/src/citra_libretro/citra_libretro.cpp	2026-12-19 13:11:37.730688120 +0300
++++ b/src/citra_libretro/citra_libretro.cpp	2026-12-19 13:11:37.838688120 +0300
+@@ -893,6 +893,12 @@
+ }
+ 
+ bool retro_unserialize(const void* data, size_t size) {
++    // dArkOS: a state this core cannot read is refused at once (RetroArch reports the failure and
++    // the game goes on), also while the shader cache loads, when the load itself is deferred and
++    // its result never reaches the frontend.
++    if (!Core::System::GetInstance().StateBufferLoadable(static_cast<const u8*>(data), size)) {
++        return false;
++    }
+     DropSavestate();
+     std::vector<u8> buffer(static_cast<const u8*>(data), static_cast<const u8*>(data) + size);
+     if (DiskLoad::InProgress()) {
+diff -ruN a/src/core/core.h b/src/core/core.h
+--- a/src/core/core.h	2026-12-19 13:11:37.714688120 +0300
++++ b/src/core/core.h	2026-12-19 13:11:37.834688120 +0300
+@@ -433,6 +433,10 @@
+ 
+     bool LoadStateBuffer(std::vector<u8> buffer);
+ 
++    /// dArkOS: whether this core can load a state from the frontend (its header: the file type,
++    /// the title, and the Azahar revision that made it); logs why not.
++    bool StateBufferLoadable(const u8* data, std::size_t size) const;
++
+     /// Applies any changes to settings to this core instance.
+     void ApplySettings();
+ 
+diff -ruN a/src/core/savestate.cpp b/src/core/savestate.cpp
+--- a/src/core/savestate.cpp	2026-12-19 13:11:37.722688120 +0300
++++ b/src/core/savestate.cpp	2026-12-19 13:11:37.838688120 +0300
+@@ -2,7 +2,10 @@
+ // Licensed under GPLv3 or any later version
+ // Refer to the LICENSE.txt file included.
+ 
++#include <algorithm>
+ #include <chrono>
++#include <cstring>
++#include <string_view>
+ #include <deque>
+ #include <memory>
+ #include <span>
+@@ -44,6 +47,29 @@
+ 
+ constexpr std::array<u8, 4> header_magic_bytes{{'C', 'S', 'T', 0x1B}};
+ 
++// dArkOS: the Azahar revisions whose save states this core reads. Azahar adds members to saved
++// classes without class versions, so a state from a release that saved other data is read
++// misaligned, with no error at the load: 2127.0 added the HLE DSP's effects and sleep state, the
++// GSP's right waiters and deferred switches, the rewritten CSND, FS's program and product info,
++// HTTP's open contexts, MCU's battery pattern and PTM's charger state. A state from 2126.2 or
++// older then aborted RetroArch right after it loaded (Super Mario 3D Land: std::out_of_range
++// "unordered_map::at", the first thread wake-up event, read right from the start of the state,
++// missing in the kernel's wake-up table read misaligned after the services). Upstream's libretro
++// core loads only its own revision, its other frontends only their own release; our builds write
++// no release ("0"), so the revision tells. The list holds the revisions checked to save the same
++// data as this core (the serialization code of the two releases compared): when the core moves
++// to a new Azahar release, compare again and keep the old revisions only if nothing changed.
++constexpr std::array<std::string_view, 2> readable_revisions{
++    "fd4c9abd98345dbefff9cef07aadaf61ee1f683d", // 2127.0.1 (dArkOS 1.13)
++    "5f885223e336d9059835cc37255a3999f7dcb042", // 2127.1.1 (dArkOS 1.14)
++};
++
++static bool RevisionReadable(const std::string& revision) {
++    return revision == Common::g_scm_rev ||
++           std::find(readable_revisions.begin(), readable_revisions.end(), revision) !=
++               readable_revisions.end();
++}
++
+ static std::string GetSaveStatePath(u64 program_id, u64 movie_id, u32 slot) {
+     if (movie_id) {
+         return fmt::format("{}{:016X}.movie{:016X}.{:02d}.cst",
+@@ -86,6 +112,10 @@
+         info.status = (Common::g_build_version == info.build_version || info.build_version.empty())
+                           ? SaveStateInfo::ValidationStatus::RevisionMismatch
+                           : SaveStateInfo::ValidationStatus::BuildMismatch;
++        // dArkOS: our builds all write the release "0"; the revision tells (RevisionReadable).
++        if (!RevisionReadable(revision)) {
++            info.status = SaveStateInfo::ValidationStatus::BuildMismatch;
++        }
+         if (info.status == SaveStateInfo::ValidationStatus::RevisionMismatch) {
+             LOG_WARNING(Core, "Save state {} was made by revision {}; loading it anyway", path,
+                         build_name);
+@@ -655,15 +685,13 @@
+     return result;
+ }
+ 
+-bool System::LoadStateBuffer(std::vector<u8> buffer) {
++bool System::StateBufferLoadable(const u8* data, std::size_t size) const {
+     CSTHeader header;
+-
+-    if (buffer.size() < sizeof(header)) {
++    if (size < sizeof(header)) {
+         LOG_ERROR(Core, "Save state too small");
+         return false;
+     }
+-
+-    header = *((CSTHeader*)buffer.data());
++    std::memcpy(&header, data, sizeof(header));
+ 
+     if (header.filetype != header_magic_bytes) {
+         LOG_ERROR(Core, "Invalid save state");
+@@ -674,14 +702,34 @@
+         LOG_ERROR(Core, "Save state isn't for the current game");
+         return false;
+     }
+-    std::string revision = fmt::format("{:02x}", fmt::join(header.revision, ""));
+-    // dArkOS: a state from another build of the core still loads (with a warning), so a
+-    // core update does not orphan every state. The states of 2126.2 and of 2126.1.2 with
+-    // the azahar-nano changes serialize the same data.
+-    if (revision != Common::g_scm_rev) {
+-        LOG_WARNING(Core,
+-                    "Save state file created from a different revision (core: {}, savestate: {})",
+-                    Common::g_scm_rev, revision);
++    const std::string revision = fmt::format("{:02x}", fmt::join(header.revision, ""));
++    if (revision == Common::g_scm_rev) {
++        return true;
++    }
++    const std::string build_name =
++        header.zero == 0 ? std::string(reinterpret_cast<const char*>(header.build_name.data()),
++                                       strnlen(reinterpret_cast<const char*>(header.build_name.data()),
++                                               header.build_name.size()))
++                         : std::string{};
++    // dArkOS: a state from another build of the core loads (with a warning) when that build saved
++    // the same data (RevisionReadable), so a core update does not orphan every state; one from a
++    // release that saved other data is refused here, before anything is torn down.
++    if (!RevisionReadable(revision)) {
++        LOG_ERROR(Core,
++                  "Save state made by Azahar {} (revision {}), which saves other data than this "
++                  "core ({}): not loaded",
++                  build_name, revision, Common::g_scm_rev);
++        return false;
++    }
++    LOG_WARNING(Core,
++                "Save state file created from a different revision (core: {}, savestate: {} {})",
++                Common::g_scm_rev, build_name, revision);
++    return true;
++}
++
++bool System::LoadStateBuffer(std::vector<u8> buffer) {
++    if (!StateBufferLoadable(buffer.data(), buffer.size())) {
++        return false;
+     }
+ 
+     // dArkOS: decompressed while the archive reads it, straight from the frontend's buffer (the

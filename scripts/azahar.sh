@@ -55,7 +55,81 @@ bitness="$(getconf LONG_BIT)"
 # GammaOS's vertex depth after it. Note 2127 relicensed files to GPLv3. 035 is 000's code on
 # 2127's API where the merge had no conflict to show it: GPU::Execute returns a Result,
 # VirtualToPhysicalAddress takes a size, ScaleUp a sample count, images their samples.
-TAG="2127.0.1"
+# 2026-12-17 (for 1.14): 037-048 are GammaOS 1.5.1's fixes in azahar-nano 1.0.9 after 000,
+# taken one by one, and one of ours (040): 037 the vertex shader's DPH and DPHI take w = 1
+# without the exact multiply too, 038 a shadow coordinate that is not a number lies outside the
+# texture, 039 a Vulkan handle moved over another frees the other's image (retired images
+# leaked), 040 the libretro Vulkan instance takes EDS2, EDS3 and dynamic vertex input only when
+# the device RetroArch negotiated has them, 041 the blank camera is grey, 042 the texture upload
+# ring is 32 MiB (128 with replacement textures; Mali pins all of it in RAM), 043 a finished
+# command buffer gives its memory back, 044 a shadow map unit holding a texture of another
+# format gets the empty map, not an assert (Captain Toad), 045 dynarmic: a coprocessor
+# instruction with no handler raises UndefinedInstruction, 046 the JIT warm-up lists are named
+# by a hash of the title's code too (a list made for another version of the game is not taken;
+# 1.13's lists are learned once more), 047 a damaged config save is formatted again, 048 a
+# shader disk cache whose last entry was cut off is trimmed to its whole entries. With 1.13's
+# profile: the same fps as 1.13 on Castlevania, Luigi's Mansion, Super Mario 3D Land and Sonic
+# Generations (RG52 Mini, 2026-12-17).
+# 036 (2026-12-17, for 1.14) is rfandango's b6b716b9e4 from llj503's tree: the ARM64 shader JIT kept
+# its return addresses below the stack pointer (post-indexed stores at -16), where they could be
+# overwritten before CALL, EX2 or LG2 returned. The same fps and CPU on the four games, no new crash.
+# 2026-12-17 (for 1.14, the owner: if not worse, with a new profile): on 2127.1.1. The series ported
+# (each patch's header says how): 000 undoes upstream's new right eye disabler (5f885223e), which
+# GammaOS's code and 009, 013, 014 and 020 do not fit, and keeps 2127.0.1's; 034 now also leaves
+# VK_EXT_robustness2 off the device the core makes for RetroArch, which 2127.1.1 (aee5fcfcf) gave
+# null descriptors: every game crashed at its start in libmali without that. Against 2127.0.1 with
+# 036, both warm: Castlevania 58.7-59.5 against 55.1-58.9 (only the first seconds differ, shaders),
+# Luigi's Mansion, Super Mario 3D Land and Sonic Generations 60 against 60, the same CPU.
+# 2026-12-18 (for 1.14, the owner: NCE goes in): 049-052 and 054 run the game's ARM code on the CPU itself (NCE),
+# gammaosnext's in-process mode of GammaOS's azahar-nano for the RG52 Mini. The kernel's PR_RG52_NCE prctl
+# (kernel_rk3562 71bd6f158, d2c382c93) runs the guest in AArch32 user mode inside the emulation thread;
+# without it the recompiler runs as before. 049 the native execution (the guest's pages viewed in the
+# low 4 GiB, its clock reads answered in the guest), 050 the kernel's config and shared pages in the
+# guest RAM, 051 system calls that change nothing answered between two runs of the guest, 052 the core
+# option Native CPU Execution (NCE): Enabled (the default) or Disabled. 054 is gammaosnext's fix for the
+# asynchronous GPU in mode 3 (interrupts raised at submit, the Mali default): a queued transfer's output
+# pages in the guest RAM are held, every access through the slow path that waits for the GPU worker,
+# until the job has run; the Luigi's Mansion remake's screen stayed black without it once the guest
+# outran the worker, as it does under NCE. 053 (that remake without the asynchronous GPU) was dropped for
+# it on 2026-12-19 (the owner).
+# 2026-12-19: 055 keeps the right-eye skips from showing a left-out pass (Super Mario 3D Land's flat blue top screen
+# for a few frames after a state load, more often under NCE; 112 blue frames in 25 loads before, none after) and
+# resets them at a state load; 056 refuses states of an Azahar release that saves other data (2126.2 and older: an
+# abort a moment after the load) instead of loading them misread; 057 keeps one cheat run event in the queue
+# instead of one more per state load.
+# RG52 Mini, malisx2, in the game from a state: Super Mario 3D Land with the frame limit off 122-125
+# against 116-118 core frames a second; at 60 fps the same fps with RetroArch at 70% of a core against 81%.
+# 2026-12-20: 060 is GammaOS's image pacing (azahar-nano 1.0.9), ported: under the asynchronous GPU a second
+# image for the top screen in one refresh is told done at the next refresh, not at once. Castlevania: Lords of
+# Shadow - Mirror of Fate drew two or three game frames in every refresh: 15.1 core frames a second from the
+# owner's state before, 59.5 after (malisx2, NCE). The other games on the test card make such an image seldom
+# or never and run as before.
+# 066 (2026-12-20): the realtime audio (016) follows the frame time, and under RetroArch that included the wait
+# of its audio write on a full buffer: longer frame, more sound, longer wait. After a state load or a stall the
+# game sat at one or two ALSA periods a frame (43 or 21.5 fps) for seconds. The wait is measured around the audio
+# callback and left out. Super Mario 3D Land after a state load: 12 s at 21-43 fps before, 2-3 s after; the
+# Luigi's Mansion remake from the owner's state 56.3-56.7 against 49.1-53.4.
+# 061 and 062 (2026-12-20) are GammaOS's (azahar-nano 1.0.9), ported: the idle rewind and the spin turns of
+# the run loop (061), and for the asynchronous GPU the list interrupts its submit-time scan does not find, learned
+# per list, with the idle guest waiting for a list that owes it an interrupt instead of letting the clock skip
+# ahead (062). The Luigi's Mansion remake from the owner's state: 59.7 against 55.7-56.7 at the 60 fps limit, 82.5
+# against 78.5 in fast forward; the gain is 062's. Where the GPU is the limit the emulated time now slows down
+# instead of the game dropping to a third refresh a frame (Luigi's Mansion 2's title screen: 12.4 emulated
+# refreshes a second against 17.9 at the same 6 game frames): the frame skip is the answer there.
+# 067 (2026-12-20): GammaOS's dead work tracker (000) walked every operation of two frames on each CPU read of
+# cached memory while it learned: the first 300 frames after a start or a state load and again after every rest
+# of 3600. The Luigi's Mansion remake ran at 40 fps instead of 60 for 13 s after each state load and every 75 s
+# of play (35 % of the emulation thread in DeadWork::OnCpuRead). The written ranges are kept as two interval
+# sets now; the same 170 s have no such phase.
+# 068-071 (2026-12-20): GammaOS's automatic frame skip (azahar-nano 0eed216c), ported, with the core option Frame
+# Skip (Auto / Off): while a game runs far under full speed because the host GPU is behind, the GPU work of every
+# other frame is left out. Luigi's Mansion 2's title screen: 22.0 emulated refreshes a second against 12.5. A
+# frame is left out only with the host 8 ms or more behind and the emulation behind real time and under 90 %:
+# Castlevania in play loses no picture or a few (59.5 and 58.8 retro_run calls a second against 59.7 and 59.5
+# without). 069 keeps the right eye skip's frame windows right beside it. 070: the libretro log backend handed
+# each line to RetroArch's log callback as its format string. 071: with the GPU's thread a refresh presented, at
+# random, the buffer swapped in at it or the one before, in every game; the swap is applied before the present now.
+TAG="2127.1.1"
 NANO="8d68e5ecaab"
 # Profile for clang's profile-guided optimisation: Super Mario 3D Land played
 # on an RG52 Mini with an instrumented build of this recipe (2026-10-20),
@@ -66,11 +140,33 @@ NANO="8d68e5ecaab"
 # clang 18), 44% of its counts are on functions whose code differs here, and
 # clang drops those. Ours names file-local functions by the path of their
 # source, so its paths are those of this tree in the image build's chroot,
-# /home/ark/rk3566_core_builds/azahar (they carry 6% of the merged counts;
+# /home/ark/rk3562_core_builds/azahar (they carry 6% of the merged counts;
 # with the training tree's paths a chroot build lost them). A new profile
 # changes this line, so the recipe's cache key changes with it.
-PGO="pgo/azahar-nano-2127-20261127.profdata.gz"
-PGO_SHA256="6bc737fde2393867de0f22a49b6ab7c5e231de22b1111a262903526141c82b2a"
+# 2026-11-27 (2127.0.1): that profile merged with one trained on 2127 here (an
+# instrumented build of this recipe in that path; Super Mario 3D Land,
+# Castlevania, Luigi's Mansion and Sonic Generations, 150 s each from boot), the
+# new runs weighted 4 so both carry about the same total count; functions 2127
+# changed keep their old record under its old hash, which clang does not take.
+# Against the old profile alone on the same core, both warm: the same fps, the
+# main thread 1-2 points of a core less (3D Land 37 against 38%, Luigi's
+# Mansion 36-37 against 38%), the GPU thread up to 4 (Sonic Generations 10-11
+# against 14%). The core's crash on exit still leaves its profile written.
+# 2026-12-17 (2127.1.1): that profile merged with one trained on 2127.1.1 the same way (the four
+# games, 150 s each; Super Mario 3D Land's run done again, as its first one crashed on exit before
+# the profile was written), the new runs weighted 8 so both carry about the same total count. Against
+# the 2127 profile on the same core: the same fps, the same CPU.
+# 2026-12-20 (1.14: the series 000-071, with NCE and the frame skip): that profile merged with one trained on
+# this series the same way, in play this time: Super Mario 3D Land, Castlevania, the Luigi's Mansion remake and
+# Sonic Generations 90 s each from the owner's save states with the frame skip off (the instrumented core is
+# slow, and every other frame left out is not what a game at full speed runs), Luigi's Mansion 2's title and
+# Sonic Lost World from their start with it on Auto; the new runs weighted 22 so both carry about the same total
+# count. Luigi's Mansion 2's first run left a profile llvm-profdata merged with "invalid profile created" (one
+# value-profile site with a repeated value): run again, clean. Against the 2127.1.1 profile on the same core: the
+# same fps at the 60 fps limit with RetroArch's threads 2-3 points of a core lower in the four games; in fast
+# forward Super Mario 3D Land 118.3 core frames a second against 118.0, the remake 86.2 against 83.0.
+PGO="pgo/azahar-nano-21271-20261220.profdata.gz"
+PGO_SHA256="72a9d3800bc0b52ddb3cdb188318b5379b084277d9b03b6a8b9abb7e320ec4c8"
 
 	# Libretro Azahar (Nintendo 3DS) build
 	if [[ "$var" == "azahar" ]] && [[ "$bitness" == "64" ]]; then
@@ -137,8 +233,8 @@ PGO_SHA256="6bc737fde2393867de0f22a49b6ab7c5e231de22b1111a262903526141c82b2a"
 		-DENABLE_TESTS=OFF \
 		-DENABLE_LTO=OFF \
 		-DCITRA_WARNINGS_AS_ERRORS=OFF \
-		-DCMAKE_C_FLAGS="-mcpu=cortex-a55 -O3 ${pgo_flags}" \
-		-DCMAKE_CXX_FLAGS="-DUSING_GLES -mcpu=cortex-a55 -O3 ${pgo_flags}"
+		-DCMAKE_C_FLAGS="${pgo_flags}" \
+		-DCMAKE_CXX_FLAGS="-DUSING_GLES ${pgo_flags}"
 	  ninja -j$(nproc) citra_libretro
 
 	  if [[ $? != "0" ]]; then

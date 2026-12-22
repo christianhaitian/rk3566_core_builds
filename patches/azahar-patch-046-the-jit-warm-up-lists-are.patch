@@ -1,0 +1,112 @@
+dArkOS: The JIT warm-up lists are named by a hash of the title's code too (a list of another version is not taken)
+
+From GammaOS 1.5.1's azahar-nano 1.0.9 (the GammaOS 1.5.1 source archive), ported onto
+1.13's tree (Azahar 2127.0.1 with azahar-patch-000..035).
+
+diff --git a/src/core/core.cpp b/src/core/core.cpp
+index e34bcf8c..9cda1fc2 100644
+--- a/src/core/core.cpp
++++ b/src/core/core.cpp
+@@ -1455,7 +1455,7 @@ SERIALIZE_IMPL(System)
+ namespace Core {
+ 
+ namespace {
+-std::string GammaJitPath(u64 title_id, u32 core) {
++std::string GammaJitPath(u64 title_id, u32 core, u32 code_hash) {
+     // The list holds block start locations, which depend on the translation options that move
+     // block boundaries (jit_cond_branch, jit_cond_mov, read the same way as MakeJit does): a list
+     // made with other options would precompile blocks the game no longer enters, so each option
+@@ -1469,8 +1469,8 @@ std::string GammaJitPath(u64 title_id, u32 core) {
+                    ? fmt::format("_t{}{}", cond_branch ? 1 : 0, cond_mov ? 1 : 0)
+                    : std::string{};
+     }();
+-    return fmt::format("{}jit/{:016X}_core{}{}.bin",
+-                       FileUtil::GetUserPath(FileUtil::UserPath::UserDir), title_id, core, tag);
++    return fmt::format("{}jit/{:016X}_c{:08x}_core{}{}.bin",
++                       FileUtil::GetUserPath(FileUtil::UserPath::UserDir), title_id, code_hash, core, tag);
+ }
+ 
+ std::vector<u64> GammaJitRead(const std::string& path) {
+@@ -1488,6 +1488,26 @@ std::vector<u64> GammaJitRead(const std::string& path) {
+ }
+ } // namespace
+ 
++u32 System::GammaJitCodeHash() const {
++    // GammaOS: FNV-1a over the code segment's bytes (the first 4 MB) and its size.
++    u32 h = 2166136261u;
++    const auto process = kernel ? kernel->GetCurrentProcess() : nullptr;
++    if (!process || !process->codeset) {
++        return h;
++    }
++    const auto& code = process->codeset->CodeSegment();
++    const auto& mem = process->codeset->memory;
++    const std::size_t end = std::min<std::size_t>(mem.size(), code.offset + code.size);
++    const std::size_t stop = std::min<std::size_t>(end, code.offset + (4u << 20));
++    for (std::size_t i = code.offset; i < stop; i++) {
++        h = (h ^ mem[i]) * 16777619u;
++    }
++    for (int k = 0; k < 4; k++) {
++        h = (h ^ ((code.size >> (k * 8)) & 0xff)) * 16777619u;
++    }
++    return h;
++}
++
+ void System::GammaJitWarm(bool after_load) {
+     gamma_jit_pending.clear();
+     gamma_jit_pending_pos.clear();
+@@ -1518,7 +1538,7 @@ void System::GammaJitWarm(bool after_load) {
+         if (!dyn) {
+             continue;
+         }
+-        gamma_jit_pending[i] = GammaJitRead(GammaJitPath(title_id, i));
++        gamma_jit_pending[i] = GammaJitRead(GammaJitPath(title_id, i, GammaJitCodeHash()));
+         // Only blocks in the title's main code segment: that code is the same in every
+         // session. Code loaded at run time (CRO modules) can sit at other addresses next time,
+         // and compiling whatever is there now trips Dynarmic's emitter (Pokemon Sun aborted
+@@ -1722,11 +1742,11 @@ void System::GammaJitSave(bool background) {
+             gamma_jit_save_busy = false;
+             return;
+         }
+-        std::thread([title_id, fresh = std::move(fresh)] {
++        std::thread([title_id, code_hash = GammaJitCodeHash(), fresh = std::move(fresh)] {
+             std::scoped_lock lock{gamma_jit_save_mutex};
+-            FileUtil::CreateFullPath(GammaJitPath(title_id, 0));
++            FileUtil::CreateFullPath(GammaJitPath(title_id, 0, code_hash));
+             for (const auto& [core, blocks] : fresh) {
+-                GammaJitMerge(GammaJitPath(title_id, core), core, blocks);
++                GammaJitMerge(GammaJitPath(title_id, core, code_hash), core, blocks);
+             }
+             gamma_jit_save_busy = false;
+         }).detach();
+@@ -1734,13 +1754,14 @@ void System::GammaJitSave(bool background) {
+     }
+ 
+     std::scoped_lock lock{gamma_jit_save_mutex};
+-    FileUtil::CreateFullPath(GammaJitPath(title_id, 0));
++    const u32 code_hash = GammaJitCodeHash();
++    FileUtil::CreateFullPath(GammaJitPath(title_id, 0, code_hash));
+     for (u32 i = 0; i < static_cast<u32>(cpu_cores.size()); i++) {
+         auto* dyn = dynamic_cast<ARM_Dynarmic*>(cpu_cores[i].get());
+         if (!dyn) {
+             continue;
+         }
+-        GammaJitMerge(GammaJitPath(title_id, i), i, dyn->GetCompiledBlocks()); // first-compile order
++        GammaJitMerge(GammaJitPath(title_id, i, code_hash), i, dyn->GetCompiledBlocks()); // first-compile order
+     }
+ }
+ 
+diff --git a/src/core/core.h b/src/core/core.h
+index 6b4d085a..81ba632a 100644
+--- a/src/core/core.h
++++ b/src/core/core.h
+@@ -253,6 +253,10 @@ public:
+ 
+     /// GammaOS JIT warm-up: compile the blocks saved by earlier sessions (all cores)
+     void GammaJitWarm(bool after_load = false);
++    /// GammaOS: a hash of the running title's code segment, in the warm-up lists' names: a list
++    /// made on another version of the title (an update, a patched build at the same addresses)
++    /// is not taken, as its block addresses may land on data in this one.
++    u32 GammaJitCodeHash() const;
+     /// GammaOS JIT warm-up: merge the currently compiled blocks into the saved lists
+     /// Saves the JIT warm-up lists; background: the periodic save (the merge and the file
+     /// write run on a worker thread).

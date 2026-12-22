@@ -10,6 +10,12 @@ aborts. Super Mario 3D Land does it at the start of world 6-3.
 
 The extension is not taken on that driver; unused units get the black
 texture, as before patch 024.
+
+Azahar 2127.1.1 (aee5fcfcf) enables the extension with nullDescriptor on the
+device the libretro core makes for RetroArch, which Instance then takes as it
+is: every game crashed at its start in libmali, on a shader worker thread
+(RG52 Mini, 2026-12-17; each new extension of that commit turned off in turn,
+only this one mattered). That device leaves it out on Arm's driver too.
 ---
 
 Rebased onto Azahar 2127.0.1 for dArkOS 1.13 (2026-11-26, a git rebase of the series; conflicts resolved by hand).
@@ -32,3 +38,26 @@ index 846d8297133d5b3c7fa9c7b5b8c5660f946cdaa5..0a604670785e2d1053678984d9ffe6cd
      const bool has_fragment_shader_interlock =
          add_extension(VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME, is_nvidia,
                        "it is broken on Nvidia drivers");
+diff --git a/src/citra_libretro/libretro_vk.cpp b/src/citra_libretro/libretro_vk.cpp
+--- a/src/citra_libretro/libretro_vk.cpp
++++ b/src/citra_libretro/libretro_vk.cpp
+@@ -106,8 +106,6 @@
+         enabled_exts, available_exts, VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
+     const bool has_index_type_uint8 = AddExtensionIfAvailable(
+         enabled_exts, available_exts, VK_EXT_INDEX_TYPE_UINT8_EXTENSION_NAME);
+-    const bool has_robustness2 =
+-        AddExtensionIfAvailable(enabled_exts, available_exts, VK_EXT_ROBUSTNESS_2_EXTENSION_NAME);
+     const bool has_pipeline_creation_cache_control = AddExtensionIfAvailable(
+         enabled_exts, available_exts, VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_EXTENSION_NAME);
+     const bool has_fragment_shader_barycentric = AddExtensionIfAvailable(
+@@ -129,6 +127,10 @@
+         driver_properties.driverID != VK_DRIVER_ID_ARM_PROPRIETARY &&
+         AddExtensionIfAvailable(enabled_exts, available_exts,
+                                 VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
++    // Not on Arm's driver either, as Instance::CreateDevice(): a sampled null descriptor faults it
++    const bool has_robustness2 =
++        driver_properties.driverID != VK_DRIVER_ID_ARM_PROPRIETARY &&
++        AddExtensionIfAvailable(enabled_exts, available_exts, VK_EXT_ROBUSTNESS_2_EXTENSION_NAME);
+ 
+     // Timeline semaphores stay off: MasterSemaphoreLibRetro uses fences instead
+     // AddExtensionIfAvailable(enabled_exts, available_exts,

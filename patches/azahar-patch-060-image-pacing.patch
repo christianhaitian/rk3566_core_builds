@@ -1,0 +1,228 @@
+dArkOS: async GPU mode 3: one image for the top screen per refresh (image pacing)
+
+From GammaOS's azahar-nano (video_core/gpu.cpp; in their 1.0.9 of the GammaOS 1.5.1 sources
+already, 7f5654a7, but not among the parts of it taken here on 2026-12-17: this tree's async
+GPU is an earlier state of theirs), ported to this tree.
+
+The problem: async GPU mode 3 tells the guest a display transfer is done as soon as it is
+submitted. A game that is not tied to the display then copies a second image to the top screen
+before the display has shown the first, and does all of a frame's work twice (or more) a
+refresh. Castlevania: Lords of Shadow - Mirror of Fate (000400000009E500), the owner's save,
+on an RG52 Mini: in every refresh two shadow passes (256x256, 4 ms), two scene passes
+(240x400, 17.3 ms each), two images for the top screen (buffers 18000000 and 18046500 in turn)
+and two for the bottom one; "gpu work per frame" 11-17 passes, 3.7-5.5 copies and blits,
+16-25 command lists, against 6 passes, 2 copies, 2 blits and 9 lists of one game frame. The
+GPU's 37-40 game frames a second were 20 refreshes: the game ran at a third of its speed.
+GammaOS's comment gives the same for Luigi's Mansion: Dark Moon's opening cutscene (12
+command lists a refresh instead of 6).
+
+How (emulation thread only; all in GPU::Async):
+- SetBufferSwap learns the top screen's buffers (the left ones the game shows, the last four)
+  and their size.
+- Execute, mode 3: a transfer or texture copy into a top screen buffer other than the one
+  filled since the last refresh is not told done at once. Its PPF credit is taken (the
+  worker's own interrupt for it is dropped as for any early one) and the buffer is remembered
+  (waiting_top); GPU::TopBufferWritten finds the buffer from CopyOutput's range.
+- VBlankCallback raises the held PPF after PDC0/PDC1 and makes the held buffer the one filled
+  in the new refresh; with nothing held it forgets the filled one.
+- ResetForLoad forgets both (a copy held when a state is loaded would raise its interrupt at
+  the first refresh after the load, for an image the loaded game never made; GammaOS: Dark
+  Moon then drew two images a refresh for about 300 refreshes after one load in five).
+- ClearAll(flush), a save state being made: the held interrupt is raised first, as the next
+  refresh would have raised it. The hold is not part of the state: saved with it, the loaded
+  game waits for that completion for ever (GammaOS: Dark Moon froze after loading a state
+  saved in play).
+- sys_gammaos_azahar_nano_image_pace=0 (the environment) turns it off, for A/B tests. No core
+  option: there is nothing for a user to choose.
+
+Not taken from GammaOS here: their frame trace records and the save_release_held switch.
+
+Checked on the console (RG52 Mini, malisx2 28600a5, NCE, 60 fps limit, 2026-12-19/20):
+- Castlevania from the owner's state: 15.1 core frames a second with the switch at 0, 59.4-59.6
+  with the pacing; GPU 98-99% -> 94-95%. RetroArch's fast-forward gives no more (59.6): the GPU
+  is the limit there.
+- The first image held is logged, and so is every 3600th. Castlevania holds one in every
+  refresh. Luigi's Mansion 2's start: a second image in 1-3 refreshes of 600 (a test build's
+  counter), 18.0 fps with and without. The Luigi's Mansion remake, Sonic Generations (59.9),
+  Sonic Lost World (60.0) and Super Mario 3D Land (60.0; 117.9 in fast-forward) never hold one:
+  nothing changes for them. The remake's 42-55 fps from run to run are the same with the switch
+  at 0.
+- Three states saved and loaded in play in Castlevania: the game goes on after each load (117
+  draws and 6 passes a refresh, 62-63 refreshes a second), and the holding with it.
+- A variant that holds only after a second image in three refreshes in a row measured the same
+  in all of these and was not taken.
+
+diff -ruN a/src/video_core/gpu.cpp b/src/video_core/gpu.cpp
+--- a/src/video_core/gpu.cpp	2026-12-19 22:39:02.873226470 +0300
++++ b/src/video_core/gpu.cpp	2026-12-19 22:39:02.917226469 +0300
+@@ -8,6 +8,8 @@
+ #include <sys/system_properties.h>
+ #include <unistd.h>
+ #include <algorithm>
++#include <utility>
++#include <array>
+ #include <cerrno>
+ #include <cstring>
+ #include <atomic>
+@@ -192,6 +194,20 @@
+         u32 size;
+     };
+     std::deque<Hold> holds;
++    // Image pacing (emulation thread only; from GammaOS's azahar-nano): told done at once, a
++    // game that draws faster than the display copies a second image to the top screen before
++    // the display has shown the first, and then does all of a frame's work twice a refresh
++    // (Castlevania: Lords of Shadow - Mirror of Fate: two shadow passes, two scene passes and
++    // two images for each screen in every refresh, so the GPU's 40 images a second were 20
++    // refreshes, a third of full speed). A copy into a top screen buffer other than the one
++    // filled since the last refresh is told done at the next refresh instead.
++    // sys.gammaos.azahar_nano.image_pace=0 turns it off.
++    std::array<PAddr, 4> top_buffers{};
++    u32 top_next = 0;
++    u32 top_bytes = 0;     // one top screen buffer, from the last swap's stride
++    PAddr filled_top = 0;  // the buffer an image went into since the last refresh, or 0
++    PAddr waiting_top = 0; // the buffer whose copy waits for the next refresh, or 0
++    u64 held_images = 0;   // copies held so far (logged)
+ 
+     std::mutex interrupt_mutex;
+     std::vector<std::pair<Service::GSP::InterruptId, u64>> interrupts;
+@@ -427,6 +443,16 @@
+     return async && async->mode >= 2 && !t_gpu_worker;
+ }
+ 
++// Image pacing (see AsyncGpu::filled_top): on unless sys.gammaos.azahar_nano.image_pace=0.
++static bool ImagePaceOn() {
++    static const bool on = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("sys.gammaos.azahar_nano.image_pace", v);
++        return v[0] != '0';
++    }();
++    return on;
++}
++
+ // Mode 3: raise an interrupt now for work just queued; the worker's own one is dropped.
+ void GPU::EagerSignal(Service::GSP::InterruptId id, u32 count) {
+     // Raised from inside the guest's GSP call: on hardware no interrupt can land before that
+@@ -1342,6 +1368,11 @@
+         for (auto& c : async->credit) {
+             c.store(0, std::memory_order_relaxed);
+         }
++        // (image pacing starts over too: a copy held for the next refresh when the state was
++        // loaded would raise its interrupt at the first refresh after the load, for an image
++        // the loaded game never made)
++        async->filled_top = 0;
++        async->waiting_top = 0;
+     }
+     SyncShadow();
+     // The emulated system around the GPU was rebuilt: its vblank event goes on the new timing
+@@ -1359,6 +1390,16 @@
+ }
+ 
+ void GPU::ClearAll(bool flush) {
++    // (flush: a save state is being made) A top screen copy held for the next refresh by the
++    // image pacing has not given the game its interrupt yet, and the hold is not part of the
++    // state: saved like that, the loaded game would wait for that completion for ever. The
++    // held interrupt is raised now, as the next refresh would have raised it; the worker still
++    // drops its own one for that copy (its credit was taken when the copy was held).
++    if (flush && async && async->waiting_top != 0) {
++        impl->signal_interrupt(Service::GSP::InterruptId::PPF, 0);
++        async->filled_top = std::exchange(async->waiting_top, 0);
++        LOG_INFO(HW_GPU, "save state: the held top screen interrupt raised before saving");
++    }
+     AsyncDrain();
+     impl->rasterizer->ClearAll(flush);
+ }
+@@ -1580,7 +1621,26 @@
+                 // a queued list may read or write); the guest gets the interrupt now.
+                 EagerSignal(Service::GSP::InterruptId::DMA);
+             } else {
+-                EagerSignal(Service::GSP::InterruptId::PPF);
++                const PAddr top = TopBufferWritten(command);
++                const bool hold = ImagePaceOn() && top != 0 && async->filled_top != 0 &&
++                                  async->filled_top != top && async->waiting_top == 0;
++                if (hold) {
++                    // (the worker's own interrupt for it is dropped as for any early one)
++                    async->credit[static_cast<std::size_t>(Service::GSP::InterruptId::PPF)]
++                        .fetch_add(1, std::memory_order_acq_rel);
++                    async->waiting_top = top;
++                    if ((async->held_images++ % 3600) == 0) {
++                        LOG_INFO(HW_GPU,
++                                 "image pacing: a top screen image held for the next refresh "
++                                 "({} so far)",
++                                 async->held_images);
++                    }
++                } else {
++                    if (top != 0) {
++                        async->filled_top = top;
++                    }
++                    EagerSignal(Service::GSP::InterruptId::PPF);
++                }
+             }
+         }
+         // The DMA copies through the requesting process's address space: taken here, the
+@@ -1643,6 +1703,22 @@
+     return false;
+ }
+ 
++// The top screen buffer (one the game has shown lately) a transfer or copy writes into, or 0.
++PAddr GPU::TopBufferWritten(const Service::GSP::Command& command) {
++    PAddr start = 0;
++    u32 extent = 0;
++    if (!async || async->top_bytes == 0 || !CopyOutput(command, start, extent) || start == 0 ||
++        extent == 0) {
++        return 0;
++    }
++    for (const PAddr b : async->top_buffers) {
++        if (b != 0 && start < b + async->top_bytes && b < start + extent) {
++            return b;
++        }
++    }
++    return 0;
++}
++
+ Result GPU::ExecuteCommand(const Service::GSP::Command& command,
+                          std::shared_ptr<Kernel::Process> dma_process) {
+     using Service::GSP::CommandId;
+@@ -1795,6 +1871,14 @@
+         if (screen_id == 0) {
+             MicroProfileFlip();
+             impl->system.perf_stats->EndGameFrame();
++            // (image pacing: the top screen's buffers are the left ones the game shows)
++            if (const auto left = VirtualToPhysicalAddress(info.address_left, info.stride)) {
++                auto& tb = async->top_buffers;
++                if (std::find(tb.begin(), tb.end(), *left) == tb.end()) {
++                    tb[async->top_next++ % tb.size()] = *left;
++                }
++                async->top_bytes = info.stride * 400; // (the top screen's 400 lines)
++            }
+         }
+         async->Enqueue([this, screen_id, info] { SetBufferSwapNow(screen_id, info, false); });
+         return;
+@@ -2242,6 +2326,15 @@
+     // Signal to GSP that GPU interrupt has occurred
+     impl->signal_interrupt(Service::GSP::InterruptId::PDC0, 0);
+     impl->signal_interrupt(Service::GSP::InterruptId::PDC1, 0);
++    if (async) {
++        // (image pacing: the copy held for this refresh is the first image of the new one)
++        if (async->waiting_top != 0) {
++            impl->signal_interrupt(Service::GSP::InterruptId::PPF, 0);
++            async->filled_top = std::exchange(async->waiting_top, 0);
++        } else {
++            async->filled_top = 0;
++        }
++    }
+ 
+     Dead().OnVBlank(impl->pica.regs.framebuffer_config[0],
+                                   impl->pica.regs.framebuffer_config[1]);
+diff -ruN a/src/video_core/gpu.h b/src/video_core/gpu.h
+--- a/src/video_core/gpu.h	2026-12-19 22:39:02.881226470 +0300
++++ b/src/video_core/gpu.h	2026-12-19 22:39:02.921226469 +0300
+@@ -164,6 +164,9 @@
+     /// The bytes a transfer or texture copy writes (false when the command does not tell them:
+     /// a transfer engine copy sized by registers).
+     bool CopyOutput(const Service::GSP::Command& command, PAddr& start, u32& extent);
++    /// Image pacing: the top screen buffer (one the game has shown lately) a transfer or copy
++    /// writes into, or 0.
++    PAddr TopBufferWritten(const Service::GSP::Command& command);
+     /// Mode 3: ends the holds on the output of queued jobs the worker has finished (all of them
+     /// after a drain; with a split worker only then).
+     void ReleaseHolds(bool drained);

@@ -1,0 +1,571 @@
+dArkOS: native execution in-process: system calls that change nothing answered between two runs of the guest
+
+From gammaosnext's work on GammaOS's azahar-nano for the RG52 Mini (branch nce-inproc, 2026-12-18:
+f955fb0f, 5457eefb and bd3b6907 on top of eb0a7b90; native_link.cpp/.h as they are there, and the
+table publishing and svc.cpp notes of its patches/0006-core.patch that the answers need), on top of
+azahar-patch-049 and 050.
+
+When the guest stops on a system call, InprocAnswer looks at tables the emulator publishes before
+every stretch (arm_dynarmic.cpp: the game's mutexes, events and address arbiters, as GammaOS's
+helper had them). If the call changes nothing the emulator has to see now, it sets the result
+registers and the guest goes on, about 1 us against 12-45 us for a stop on the RG52 Mini:
+- ArbitrateAddress (0x22): a signal of a known arbiter on an address no thread waits on (none for
+  a thread of priority 49 or more: the arbiters are not published for it);
+- WaitSynchronization1 (0x24) and WaitSynchronizationN (0x25): every object an event or mutex of
+  the tables (not one with waiters, an HLE service listening, or a pulse event) and the wait met
+  now (any: the first ready one in order, r1 its index; all: every one ready). The take is made in
+  the tables and recorded; the emulator replays the takes on the kernel's objects after the
+  stretch, so they end as the calls would have left them.
+Each answered call costs the guest the cycles svc.cpp's table charges for it (5664, 4005, 6918), so
+the game sees the same time pass whichever side answers. bd3b6907 is part of it: after an answer,
+a stop by the budget before the guest's next run is a preemption (left as a system call stop, the
+emulator served the call again with the answer's registers, and Sonic Generations hung).
+
+The kernel side brought for it: WaitObject::HasHLENotifier, AddressArbiter::GetWaitAddresses, and
+in svc.cpp the notes that put a game's mutexes (WaitSynchronization1/N), events (WaitSynchronizationN,
+SignalEvent, ClearEvent) and arbiters (ArbitrateAddress) into the tables, and the mark that any
+call served by the emulator may have changed a mutex. Left out: what only GammaOS's helper does
+with the same tables (clears, signals and releases answered without a stop; their replay), its
+system call trace (2d3e2c6d) and the Android sleep change in eb0a7b90 (243d5a25: the microphone).
+
+GammaOS on the RG52 Mini, frame limit off: Sonic Generations 224.0 % to 233.6 %, Super Mario 3D Land
+and Luigi's Mansion 2 the same. sys_gammaos_azahar_nano_nce_answer=0 in the environment turns it
+off (the tables are then not published in-process either).
+
+diff --git a/src/core/arm/dynarmic/arm_dynarmic.cpp b/src/core/arm/dynarmic/arm_dynarmic.cpp
+index e631e2aaa4c9d836741e250c884568a4a3318f65..836d0f21bc27933b92e8599dce5255d33ed85ca8 100644
+--- a/src/core/arm/dynarmic/arm_dynarmic.cpp
++++ b/src/core/arm/dynarmic/arm_dynarmic.cpp
+@@ -25,6 +25,11 @@
+ #include "core/arm/exception_handler.h"
+ #include "core/core.h"
+ #include "core/core_timing.h"
++#include "core/hle/kernel/address_arbiter.h"
++#include "core/hle/kernel/event.h"
++#include "core/hle/kernel/mutex.h"
++#include "core/hle/kernel/process.h"
++#include "core/hle/kernel/thread.h"
+ #include "core/loader/loader.h"
+ #ifdef ENABLE_GDBSTUB
+ #include "core/gdbstub/gdbstub.h"
+@@ -523,12 +528,100 @@ bool ARM_Dynarmic::RunNative() {
+         const bool count_this =
+             count_mode == 1 ||
+             (count_mode == 2 && (last_stretch_ns[GetID() & 3] >= 30000 || last_ran_out[GetID() & 3]));
+-        // (dArkOS: no helper, so no mutexes, events or arbiters answered outside the emulator:
+-        // in-process every such call is a stop, as GammaOS's in-process mode does)
++        // (the mutexes, events and address arbiters the stretch may answer calls on without a
++        // stop, InprocAnswer: published again when a system call served here may have changed a
++        // mutex, and the thread that runs named)
++        Kernel::Thread* const mutex_thread =
++            Native::MutexOn() ? system.Kernel().GetCurrentThreadManager().GetCurrentThread() : nullptr;
++        if (mutex_thread) {
++            const auto process = system.Kernel().GetCurrentProcess();
++            if (Native::MutexesStale() && process) {
++                std::vector<Native::MutexState> table;
++                for (const u32 handle : Native::MutexHandles(process->process_id)) {
++                    const auto mutex = process->handle_table.Get<Kernel::Mutex>(handle);
++                    if (!mutex) {
++                        continue;
++                    }
++                    table.push_back({handle, static_cast<u32>(std::max(mutex->lock_count, 0)),
++                                     mutex->holding_thread ? mutex->holding_thread->thread_id : 0u,
++                                     !mutex->GetWaitingThreads().empty()});
++                }
++                Native::PublishMutexes(table);
++            }
++            Native::SetMutexThread(mutex_thread->thread_id);
++            // The events, as they are now (an HLE service or another core's thread may have
++            // changed who waits since the last stretch): busy when a signal has to wake or tell
++            // someone.
++            if (Native::EventsOn() && process) {
++                const auto& handles = Native::EventHandles(process->process_id);
++                std::vector<Native::EventState> events;
++                events.reserve(handles.size());
++                for (const u32 handle : handles) {
++                    const auto event = process->handle_table.Get<Kernel::Event>(handle);
++                    if (!event) {
++                        continue;
++                    }
++                    events.push_back({handle,
++                                      !event->GetWaitingThreads().empty() ||
++                                          event->HasHLENotifier() ||
++                                          event->GetResetType() == Kernel::ResetType::Pulse,
++                                      !event->ShouldWait(mutex_thread),
++                                      event->GetResetType() == Kernel::ResetType::OneShot});
++                }
++                Native::PublishEvents(events);
++            }
++            // The address arbiters whose signals that wake nobody may be answered, with every
++            // address a thread waits on now. A thread of priority 49 or lower is charged 1614
++            // ticks for such a signal: none is answered for it.
++            if (Native::ArbitrateOn() && process) {
++                std::vector<u32> arbiters, waits;
++                if (mutex_thread->current_priority < 49) {
++                    for (const u32 handle : Native::ArbiterHandles(process->process_id)) {
++                        const auto arbiter =
++                            process->handle_table.Get<Kernel::AddressArbiter>(handle);
++                        if (!arbiter) {
++                            continue;
++                        }
++                        arbiters.push_back(handle);
++                        arbiter->GetWaitAddresses(waits);
++                    }
++                }
++                Native::PublishArbiters(arbiters, waits);
++            }
++        }
+         const Native::Stop stop = Native::Run(run_budget, work_limit, count_this);
+         last_stretch_ns[GetID() & 3] = stop.nanoseconds;
+         last_ran_out[GetID() & 3] = stop.reason == NATIVE_STOP_PREEMPT;
+         last_preempted[GetID() & 3] = stop.reason == NATIVE_STOP_PREEMPT;
++        // The takes answered in the stretch, done in the same order on the kernel's events and
++        // mutexes: they end exactly as the system calls would have left them. (dArkOS: takes
++        // only; GammaOS's helper also clears, signals and releases, none of which runs here.)
++        if (mutex_thread) {
++            const u32 done = Native::MutexesDoneCount();
++            if (done != 0) {
++                const auto process = system.Kernel().GetCurrentProcess();
++                for (u32 i = 0; i < done && process; i++) {
++                    u32 call = 0, handle = 0;
++                    Native::MutexDone(i, call, handle);
++                    if (call != 0x24) {
++                        continue;
++                    }
++                    // (of an event, taken as the kernel takes it: a one-shot event cleared)
++                    if (const auto event = process->handle_table.Get<Kernel::Event>(handle)) {
++                        if (!event->ShouldWait(mutex_thread)) {
++                            event->Acquire(mutex_thread);
++                        }
++                        continue;
++                    }
++                    if (const auto mutex = process->handle_table.Get<Kernel::Mutex>(handle)) {
++                        if (!mutex->ShouldWait(mutex_thread)) {
++                            mutex->Acquire(mutex_thread);
++                        }
++                    }
++                }
++                Native::ClearMutexesDone();
++            }
++        }
+         if (stop.reason == NATIVE_STOP_BROKEN) {
+             break;
+         }
+@@ -635,6 +728,9 @@ bool ARM_Dynarmic::RunNative() {
+         if (const u64 given = Native::ClockGiven(); given > clock_base + slept) {
+             charge = std::max<u64>(charge, given - clock_base - slept);
+         }
++        // (the calls answered without a stop cost the guest what they cost when the emulator
++        // serves them: the game sees the same time pass either way)
++        charge += Native::TakeAnsweredTicks();
+         GetTimer().AddTicks(charge);
+         Core::gamma_native_ticks[GetID() & 3] += charge;
+         if (GammaLedger::watch_address != 0) [[unlikely]] {
+diff --git a/src/core/arm/native/native_link.cpp b/src/core/arm/native/native_link.cpp
+index 1080c3c7f5151a16612b4785c1c017e876b0fd03..708a1e9b3ebfa5bfaea57bd5fe56d2744e25e30b 100644
+--- a/src/core/arm/native/native_link.cpp
++++ b/src/core/arm/native/native_link.cpp
+@@ -121,6 +121,12 @@ u64 g_between_ns = 0, g_between_n = 0, g_short_ns = 0, g_short_n = 0;
+ /// call's number, or 0x80 + the stop's reason; and the clock reads answered in the guest)
+ std::array<u64, 256> g_after_ns{}, g_after_n{};
+ u64 g_clock_answers = 0, g_clock_left = 0;
++/// (in-process: the system calls answered between two runs of the guest, InprocAnswer: signals of
++/// ArbitrateAddress, WaitSynchronizationN, WaitSynchronization1)
++std::array<u64, 3> g_answered{};
++/// (the emulated cycles of the calls InprocAnswer answered in the stretch: as svc.cpp's table
++/// charges them when the emulator serves the call, taken by the stretch's charge)
++u64 g_answer_ticks = 0;
+ 
+ // ---- In the emulator's own process ----------------------------------------------------------
+ // (With a kernel that has the RG52 Mini's prctl interface for it, arch/arm64/kernel/rg52_nce.c;
+@@ -494,6 +500,174 @@ u64 InprocWork() {
+ }
+ 
+ /// NATIVE_CMD_RUN on this thread
++/// sys.gammaos.azahar_nano.nce_answer=0: no system call answered between two runs of the guest
++bool InprocAnswersOn() {
++    static const bool on = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("sys.gammaos.azahar_nano.nce_answer", v);
++        return v[0] != '0';
++    }();
++    return on;
++}
++
++/// Whether the guest's words [address, address + bytes) are readable here (pages in the RAM file)
++bool InprocReadable(u32 address, u32 bytes) {
++    if (bytes == 0 || address < NATIVE_REGIONS_END || address >= NATIVE_GUEST_END ||
++        bytes > NATIVE_GUEST_END - address || (address & 3u) != 0) {
++        return false;
++    }
++    for (u32 page = address >> 12; page <= (address + bytes - 1) >> 12; page++) {
++        if ((inproc_pages[page] & 1u) == 0) {
++            return false;
++        }
++    }
++    return true;
++}
++
++/// The take of a waitable object the tables published for the stretch know (arm_dynarmic.cpp):
++/// 1 when it is ready for the stretch's thread, 0 when not, -1 when it is not in the tables (or
++/// a pulse event or one an HLE service listens to: the emulator's). `take` takes it, as the
++/// kernel's Acquire would, in the table and in the record the emulator replays after the stretch.
++int InprocTake(u32 handle, bool take) {
++    const u32 events = std::min(shared->event_count, NATIVE_MOST_EVENTS);
++    for (u32 i = 0; i < events; i++) {
++        NativeEvent& e = shared->events[i];
++        if (e.handle != handle) {
++            continue;
++        }
++        if ((e.busy & 1u) != 0) {
++            return -1;
++        }
++        if ((e.busy & 2u) == 0) {
++            return 0;
++        }
++        if (take) {
++            if ((e.busy & 4u) != 0) {
++                e.busy &= ~2u; // (a one-shot event: the take clears it)
++            }
++            shared->mutex_done[shared->mutex_done_count] = NativeMutexDone{0x24u, handle};
++            shared->mutex_done_count = shared->mutex_done_count + 1;
++        }
++        return 1;
++    }
++    const u32 mutexes = shared->mutex_enabled ? std::min(shared->mutex_count, NATIVE_MOST_MUTEXES) : 0;
++    for (u32 i = 0; i < mutexes; i++) {
++        NativeMutex& m = shared->mutexes[i];
++        if (m.handle != handle) {
++            continue;
++        }
++        if (m.lock_count != 0 && m.owner != shared->mutex_thread) {
++            return 0;
++        }
++        if (take) {
++            m.lock_count = m.lock_count + 1;
++            m.owner = shared->mutex_thread;
++            shared->mutex_done[shared->mutex_done_count] = NativeMutexDone{0x24u, handle};
++            shared->mutex_done_count = shared->mutex_done_count + 1;
++        }
++        return 1;
++    }
++    return -1;
++}
++
++/// GammaOS: a system call answered here, between two runs of the guest, where the tables the
++/// emulator published before the stretch show it changes nothing the emulator has to see now.
++/// A stop costs the emulator some 12 (ArbitrateAddress) to 33 us (WaitSynchronizationN) on the
++/// RG52 Mini; the guest's next run, about 1 us.
++/// - ArbitrateAddress (0x22): a signal of a known arbiter on an address no thread waits on
++///   wakes nobody (none is answered for a thread of priority 49 or lower: the arbiters are not
++///   published for it);
++/// - WaitSynchronizationN (0x25) and WaitSynchronization1 (0x24): the objects are events or
++///   mutexes of the tables and the wait is met now (any: the first ready one in order, every one
++///   before it known and not ready; all: every one ready). Taken as the kernel takes them, the
++///   emulator replays the takes after the stretch (mutex_done).
++bool InprocAnswer(NceRun& run, u32 number) {
++    if (shared->mutex_done_count + 16 > NATIVE_MOST_MUTEX_DONE) {
++        return false;
++    }
++    switch (number) {
++    case 0x22: {
++        // r0 the arbiter, r1 the address, r2 the type (0: signal), r3 the count
++        if (run.r[2] != 0) {
++            return false;
++        }
++        const u32 n = std::min(shared->arbiter_count, NATIVE_MOST_ARBITERS);
++        bool known = false;
++        for (u32 i = 0; i < n && !known; i++) {
++            known = shared->arbiters[i] == run.r[0];
++        }
++        if (!known) {
++            return false;
++        }
++        const u32 w = std::min(shared->arbiter_wait_count, NATIVE_MOST_ARBITER_WAITS);
++        for (u32 i = 0; i < w; i++) {
++            if (shared->arbiter_waits[i] == run.r[1]) {
++                return false;
++            }
++        }
++        run.r[0] = 0;
++        shared->arbiter_answers = shared->arbiter_answers + 1;
++        g_answered[0]++;
++        g_answer_ticks += 5664; // (svc.cpp: ArbitrateAddress)
++        return true;
++    }
++    case 0x24: {
++        // r0 the handle, r2 and r3 the timeout
++        if (InprocTake(run.r[0], false) != 1) {
++            return false;
++        }
++        InprocTake(run.r[0], true);
++        run.r[0] = 0;
++        g_answered[2]++;
++        g_answer_ticks += 4005; // (svc.cpp: WaitSynchronization1)
++        return true;
++    }
++    case 0x25: {
++        // r0 and r4 the timeout, r1 the handles, r2 their count, r3 all (else any); out: r0 the
++        // result, r1 the index of the object taken (any)
++        const u32 count = run.r[2];
++        if (count == 0 || count > 16 || !InprocReadable(run.r[1], count * 4)) {
++            return false;
++        }
++        u32 handles[16];
++        std::memcpy(handles, reinterpret_cast<const void*>(static_cast<uintptr_t>(run.r[1])), count * 4);
++        if (run.r[3] != 0) {
++            for (u32 i = 0; i < count; i++) {
++                if (InprocTake(handles[i], false) != 1) {
++                    return false;
++                }
++            }
++            for (u32 i = 0; i < count; i++) {
++                InprocTake(handles[i], true);
++            }
++            run.r[0] = 0; // (r1 is left as it was, as the kernel leaves `out`)
++        } else {
++            u32 i = 0;
++            for (; i < count; i++) {
++                const int ready = InprocTake(handles[i], false);
++                if (ready < 0) {
++                    return false;
++                }
++                if (ready > 0) {
++                    break;
++                }
++            }
++            if (i == count) {
++                return false;
++            }
++            InprocTake(handles[i], true);
++            run.r[0] = 0;
++            run.r[1] = i;
++        }
++        g_answered[1]++;
++        g_answer_ticks += 6918; // (svc.cpp: WaitSynchronizationN)
++        return true;
++    }
++    default:
++        return false;
++    }
++}
++
+ void InprocRun(u64 budget_ns) {
+     NativeContext& c = shared->context;
+     shared->clock_given = shared->clock_base;
+@@ -543,6 +717,7 @@ void InprocRun(u64 budget_ns) {
+         inproc_clock->slept = 0;
+         inproc_clock->counter_start = CounterNow();
+     }
++    const bool answer_here = InprocAnswersOn() && shared->mutex_thread != 0;
+     const u64 began = CounterNow();
+     u32 stop = NATIVE_STOP_PREEMPT, value = 0;
+     for (;;) {
+@@ -609,6 +784,13 @@ void InprocRun(u64 budget_ns) {
+             } else if (clock_here && value == 0x28u && (run.cpsr & 0x20) == 0) {
+                 // (this one is the emulator's; the next goes through the trampoline)
+                 InprocPatchClock(pc - 4);
++            } else if (answer_here && InprocAnswer(run, value)) {
++                // (answered: the guest goes on behind the call. A stop by the budget before its
++                // next run is a preemption: left as a stop at this call, the emulator served the
++                // call again with the answer's registers, and Sonic Generations hung)
++                stop = NATIVE_STOP_PREEMPT;
++                value = 0;
++                continue;
+             }
+             break;
+         case kNceFault:
+@@ -1329,6 +1511,12 @@ u64 ClockSlept() {
+     return state == State::Up ? shared->clock_slept : 0;
+ }
+ 
++u64 TakeAnsweredTicks() {
++    const u64 ticks = g_answer_ticks;
++    g_answer_ticks = 0;
++    return ticks;
++}
++
+ namespace {
+ std::atomic<bool> g_nudged{false};
+ } // Anonymous namespace
+@@ -1360,7 +1548,8 @@ bool MutexOn() {
+         __system_property_get("sys.gammaos.azahar_nano.nce_mutex", v);
+         return v[0] != '0';
+     }();
+-    return on && state == State::Up && !inproc;
++    // (in-process: the tables are published for InprocAnswer)
++    return on && state == State::Up && (!inproc || InprocAnswersOn());
+ }
+ 
+ void NoteMutex(u32 process_id, u32 handle) {
+@@ -1458,7 +1647,7 @@ void PublishEvents(const std::vector<EventState>& events) {
+     for (u32 i = 0; i < n; i++) {
+         shared->events[i] = NativeEvent{
+             events[i].handle, (events[i].busy ? 1u : 0u) |
+-                                  (events[i].signaled && WaitEventsOn() ? 2u : 0u) |
++                                  (events[i].signaled && (WaitEventsOn() || inproc) ? 2u : 0u) |
+                                   (events[i].one_shot ? 4u : 0u)};
+     }
+     shared->event_count = n;
+@@ -1735,15 +1924,20 @@ Stop Run(u64 budget_ns, u32 work_limit, bool count) {
+                                         g_after_n[k], g_after_ns[k] / 1e3 / g_after_n[k], g_after_ns[k] / 1e6);
+                 }
+                 static u64 last_clock_answers = 0, last_clock_left = 0;
++                static std::array<u64, 3> last_answered{};
+                 if (!text.empty() || g_clock_answers != last_clock_answers) {
+                     LOG_INFO(Core_ARM11,
+                              "native: in {:.1f} s stretches {:.1f} ms, emulator between them {:.1f} ms, clock "
+-                             "reads answered in the guest {} (past the bound, left to the emulator {}); emulator "
+-                             "time by what stopped the guest (call number, or stop reason):{}",
++                             "reads answered in the guest {} (past the bound, left to the emulator {}), calls "
++                             "answered between runs: ArbitrateAddress {} WaitSynchronizationN {} "
++                             "WaitSynchronization1 {}; emulator time by what stopped the guest (call number, "
++                             "or stop reason):{}",
+                              (now - window_start) / 1e9, (counts.nanoseconds - last.nanoseconds) / 1e6,
+                              g_between_ns / 1e6, g_clock_answers - last_clock_answers, g_clock_left - last_clock_left,
+-                             text);
++                             g_answered[0] - last_answered[0], g_answered[1] - last_answered[1],
++                             g_answered[2] - last_answered[2], text);
+                 }
++                last_answered = g_answered;
+                 last_clock_answers = g_clock_answers;
+                 last_clock_left = g_clock_left;
+                 g_after_ns.fill(0);
+diff --git a/src/core/arm/native/native_link.h b/src/core/arm/native/native_link.h
+index 4b01befd64495f91a53c790f13f8c1e72c718967..37df0ce1a95088d3e868f5fbb34cff9a64b846f1 100644
+--- a/src/core/arm/native/native_link.h
++++ b/src/core/arm/native/native_link.h
+@@ -77,6 +77,9 @@ u32 StopsLetGo();
+ void SetSleepAlone(bool alone);
+ /// After a stretch: emulated ticks of the sleeps the helper answered in it
+ u64 ClockSlept();
++/// After a stretch: the emulated cycles of the system calls answered between two runs of the
++/// guest (in-process), as the emulator charges the same calls; cleared by the call
++u64 TakeAnsweredTicks();
+ 
+ /// From any thread (the GPU worker, when it has an interrupt for the guest): the stretch that
+ /// is open, if any, is asked to stop, and the run of stretches for the current slice ends at
+diff --git a/src/core/hle/kernel/address_arbiter.cpp b/src/core/hle/kernel/address_arbiter.cpp
+index 583a979c93b266ff0729306facc1122cc8552208..6500fd8bc85b41bbf83e67512441b87ae8191c29 100644
+--- a/src/core/hle/kernel/address_arbiter.cpp
++++ b/src/core/hle/kernel/address_arbiter.cpp
+@@ -115,6 +115,14 @@ void AddressArbiter::WakeUp(ThreadWakeupReason reason, std::shared_ptr<Thread> t
+                           waiting_threads.end());
+ };
+ 
++void AddressArbiter::GetWaitAddresses(std::vector<u32>& out) const {
++    for (const auto& thread : waiting_threads) {
++        if (std::find(out.begin(), out.end(), thread->wait_address) == out.end()) {
++            out.push_back(thread->wait_address);
++        }
++    }
++}
++
+ Result AddressArbiter::ArbitrateAddress(std::shared_ptr<Thread> thread, ArbitrationType type,
+                                         VAddr address, s32 value, u64 nanoseconds) {
+     switch (type) {
+diff --git a/src/core/hle/kernel/address_arbiter.h b/src/core/hle/kernel/address_arbiter.h
+index 677b70d8307b24aa1dee1e05f74709dd028f2e36..598c606a580b865a74552089027a1db3bda6aced 100644
+--- a/src/core/hle/kernel/address_arbiter.h
++++ b/src/core/hle/kernel/address_arbiter.h
+@@ -53,6 +53,10 @@ public:
+     Result ArbitrateAddress(std::shared_ptr<Thread> thread, ArbitrationType type, VAddr address,
+                             s32 value, u64 nanoseconds);
+ 
++    /// GammaOS: adds the addresses threads wait on to `out` (native execution answers a signal
++    /// on any other address without a stop)
++    void GetWaitAddresses(std::vector<u32>& out) const;
++
+     class Callback;
+ 
+ private:
+diff --git a/src/core/hle/kernel/svc.cpp b/src/core/hle/kernel/svc.cpp
+index 91c328b6087392b3fb9f33c58d6307f51de40018..3203dfe3ac375de62ec00f00072cdab9408a659a 100644
+--- a/src/core/hle/kernel/svc.cpp
++++ b/src/core/hle/kernel/svc.cpp
+@@ -15,6 +15,7 @@
+ #include "common/scm_rev.h"
+ #include "common/settings.h"
+ #include "core/arm/arm_interface.h"
++#include "core/arm/native/native_link.h"
+ #include "core/arm/exception_handler.h"
+ #include "core/core.h"
+ #include "core/core_timing.h"
+@@ -850,6 +851,10 @@ Result SVC::WaitSynchronization1(Handle handle, s64 nano_seconds) {
+     }    auto object = kernel.GetCurrentProcess()->handle_table.Get<WaitObject>(handle);
+     Thread* thread = kernel.GetCurrentThreadManager().GetCurrentThread();
+     R_UNLESS(object, ResultInvalidHandle);
++    if (object->GetHandleType() == HandleType::Mutex) {
++        // (a mutex the game takes: native execution may answer its takes from now on)
++        Core::Native::NoteMutex(kernel.GetCurrentProcess()->process_id, handle);
++    }
+ 
+     LOG_TRACE(Kernel_SVC, "called handle=0x{:08X}({}:{}), nanoseconds={}", handle,
+               object->GetTypeName(), object->GetName(), nano_seconds);
+@@ -901,6 +906,13 @@ Result SVC::WaitSynchronizationN(s32* out, VAddr handles_address, s32 handle_cou
+         auto object = kernel.GetCurrentProcess()->handle_table.Get<WaitObject>(handle);
+         R_UNLESS(object, ResultInvalidHandle);
+         objects[i] = object;
++        // (native execution: the events and mutexes a game waits on, so a wait met already can
++        // be answered without a stop)
++        if (object->GetHandleType() == HandleType::Event) {
++            Core::Native::NoteEvent(kernel.GetCurrentProcess()->process_id, handle);
++        } else if (object->GetHandleType() == HandleType::Mutex) {
++            Core::Native::NoteMutex(kernel.GetCurrentProcess()->process_id, handle);
++        }
+     }
+ 
+     if (wait_all) {
+@@ -1185,6 +1197,8 @@ Result SVC::ArbitrateAddress(Handle handle, u32 address, u32 type, u32 value, s6
+     std::shared_ptr<AddressArbiter> arbiter =
+         kernel.GetCurrentProcess()->handle_table.Get<AddressArbiter>(handle);
+     R_UNLESS(arbiter, ResultInvalidHandle);
++    // (native execution: a signal of this arbiter that wakes nobody may be answered without a stop)
++    Core::Native::NoteArbiter(kernel.GetCurrentProcess()->process_id, handle);
+ 
+     auto res =
+         arbiter->ArbitrateAddress(SharedFrom(kernel.GetCurrentThreadManager().GetCurrentThread()),
+@@ -1616,6 +1630,8 @@ Result SVC::SignalEvent(Handle handle) {
+ 
+     std::shared_ptr<Event> evt = kernel.GetCurrentProcess()->handle_table.Get<Event>(handle);
+     R_UNLESS(evt, ResultInvalidHandle);
++    // (an event the game signals: native execution may answer waits on it from now on)
++    Core::Native::NoteEvent(kernel.GetCurrentProcess()->process_id, handle);
+ 
+     evt->Signal();
+     return ResultSuccess;
+@@ -1627,6 +1643,8 @@ Result SVC::ClearEvent(Handle handle) {
+ 
+     std::shared_ptr<Event> evt = kernel.GetCurrentProcess()->handle_table.Get<Event>(handle);
+     R_UNLESS(evt, ResultInvalidHandle);
++    // (an event the game clears: native execution may answer waits on it from now on)
++    Core::Native::NoteEvent(kernel.GetCurrentProcess()->process_id, handle);
+ 
+     evt->Clear();
+     return ResultSuccess;
+@@ -2524,6 +2542,8 @@ void SVC::CallSVC(u32 immediate) {
+ 
+     const FunctionDef* info = GetSVCInfo(immediate);
+     LOG_TRACE(Kernel_SVC, "calling {}", info->name);
++    // (GammaOS: any call served here may change a mutex native execution keeps a copy of)
++    Core::Native::MarkMutexesStale();
+     // GammaOS debug (sys.gammaos.azahar_nano.svc_stats=1): histogram of SVCs, logged every 2 s.
+     {
+         static bool enabled = false;
+diff --git a/src/core/hle/kernel/wait_object.h b/src/core/hle/kernel/wait_object.h
+index 95e804f92815080070de7a6ef8958e9f74af88f3..f7356cdf89c53768fa2726a785e43f9f911fca4a 100644
+--- a/src/core/hle/kernel/wait_object.h
++++ b/src/core/hle/kernel/wait_object.h
+@@ -56,6 +56,12 @@ public:
+     /// Sets a callback which is called when the object becomes available
+     void SetHLENotifier(std::function<void()> callback);
+ 
++    /// GammaOS: whether an HLE service listens to this object (a signal then has work to do
++    /// even with no thread waiting)
++    bool HasHLENotifier() const {
++        return static_cast<bool>(hle_notifier);
++    }
++
+ private:
+     /// Threads waiting for this object to become available
+     std::vector<std::shared_ptr<Thread>> waiting_threads;

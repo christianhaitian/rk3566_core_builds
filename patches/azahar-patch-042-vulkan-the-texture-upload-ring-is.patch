@@ -1,0 +1,38 @@
+dArkOS: Vulkan: the texture upload ring is 32 MiB, 128 MiB with replacement textures
+
+From GammaOS 1.5.1's azahar-nano 1.0.9 (the GammaOS 1.5.1 source archive), ported onto
+1.13's tree (Azahar 2127.0.1 with azahar-patch-000..035).
+
+diff --git a/src/video_core/renderer_vulkan/vk_texture_runtime.cpp b/src/video_core/renderer_vulkan/vk_texture_runtime.cpp
+index 1fcd4bd1..726aafc1 100644
+--- a/src/video_core/renderer_vulkan/vk_texture_runtime.cpp
++++ b/src/video_core/renderer_vulkan/vk_texture_runtime.cpp
+@@ -166,10 +166,15 @@ vk::ImageSubresourceRange MakeSubresourceRange(vk::ImageAspectFlags aspect, u32
+     };
+ }
+ 
+-// dArkOS: 128 MiB, not 512. The driver backs the whole ring with RAM from the start and it
+-// cannot be swapped; one upload is a guest texture at native size (4 MiB at most) or a
+-// custom texture, and a full ring waits for the GPU's older reads, it does not fail.
+-constexpr u64 UPLOAD_BUFFER_SIZE = 128_MiB;
++// dArkOS: 32 MiB, 128 MiB with replacement textures (upstream's is 512). The driver backs the
++// whole ring with RAM from the start and it cannot be swapped; one upload is a guest texture at
++// native size (8 MiB at most: 1024x1024 at 8 bytes a pixel) or a replacement texture (up to
++// 64 MiB), and a full ring waits for the GPU's older reads, it does not fail. GammaOS 1.5.1
++// found the uploads in flight never needing more than a few MiB, and every state load passing
++// further through the ring (Super Mario 3D Land on the RG DS Plus: 3.8 MiB at most in flight).
++u64 UploadBufferSize() {
++    return Settings::values.custom_textures.GetValue() ? u64{128_MiB} : u64{32_MiB};
++}
+ constexpr u64 DOWNLOAD_BUFFER_SIZE = 16_MiB;
+ 
+ } // Anonymous namespace
+@@ -305,7 +310,7 @@ TextureRuntime::TextureRuntime(const Instance& instance, Scheduler& scheduler,
+                                u32 num_swapchain_images_)
+     : instance{instance}, scheduler{scheduler}, renderpass_cache{renderpass_cache},
+       blit_helper{instance, scheduler, renderpass_cache, update_queue},
+-      upload_buffer{instance, scheduler, vk::BufferUsageFlagBits::eTransferSrc, UPLOAD_BUFFER_SIZE,
++      upload_buffer{instance, scheduler, vk::BufferUsageFlagBits::eTransferSrc, UploadBufferSize(),
+                     BufferType::Upload},
+       download_buffer{instance, scheduler,
+                       vk::BufferUsageFlagBits::eTransferDst |

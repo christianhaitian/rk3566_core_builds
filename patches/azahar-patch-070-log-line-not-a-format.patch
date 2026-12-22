@@ -1,0 +1,22 @@
+dArkOS: a log line is text, not a printf format
+
+The libretro log backend handed each formatted line to RetroArch's log callback as its format
+string (callback(level, str.c_str())). The callback is printf-like, so a '%' in a line was read
+as a conversion: "speed 151 % active 1" came out as "speed 151  0x1.565707320293p+583ctive 1"
+(found in a frame skip trace, 2026-12-20), and a line with "%s" or "%n" in it (a file name, a
+title, a path) would read or write through whatever was on the stack. The line now goes through
+"%s".
+
+diff -ruN a/src/common/logging/backend.cpp b/src/common/logging/backend.cpp
+--- a/src/common/logging/backend.cpp	2026-12-17 09:23:44.556676714 +0300
++++ b/src/common/logging/backend.cpp	2026-12-20 16:29:11.263800508 +0300
+@@ -96,7 +96,8 @@
+         }
+ 
+         auto str = FormatLogMessage(entry).append(1, '\n');
+-        callback(log_level, str.c_str());
++        // dArkOS (070): the line is text, not a format (a '%' in it was read as a conversion)
++        callback(log_level, "%s", str.c_str());
+     }
+ 
+     void Flush() override {}

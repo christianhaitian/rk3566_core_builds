@@ -1,0 +1,3457 @@
+dArkOS: native execution of the guest's ARM code in the emulator's own process (GammaOS's in-process NCE)
+
+From gammaosnext's work on GammaOS's azahar-nano for the RG52 Mini (branch nce-inproc, 2026-12-18:
+c091424e, and 1b74eae7 for the clock read answered in the guest; core/src/core/arm/native/
+native_link.cpp, native_link.h and native_shared.h, common/gammaos_ledger.h, and the native hooks
+of its patches/0006-core.patch), ported onto 1.14's tree (Azahar 2127.1.1 with
+azahar-patch-000..048).
+
+The 3DS's ARM11 code is mostly plain ARMv6K, which the RG52's Cortex-A53 runs itself in AArch32
+user mode. With the RG52 Mini kernel's prctl (PR_RG52_NCE_RUN2, arch/arm64/kernel/rg52_nce.c of
+kernel_rk3562, gammaosnext's rg52-nce commits 41ba25207 and 11f89008f) the emulation thread enters
+the guest with its registers and gets them back when the guest makes a system call, faults, meets an
+instruction the host does not run, or its time budget ends; the emulator then serves the call, and the
+recompiler carries the guest over what the host cannot run. The guest's memory (000's guest RAM memfd)
+is mapped at the guest's own addresses in the low 4 GiB of the process, kept in step with the
+fastmem view of the page table that runs; the kernel reads the thread's perf instruction counter
+(stretches are charged by the instructions they ran) and passes over conditional breakpoints whose
+condition fails. Writes of the floating point status register are patched to a trap so short vector
+code stays with the recompiler; save states hold the program's own code (GiveCodeBack); a GPU worker
+interrupt for the guest cuts a stretch short (Nudge); no JIT warm-up while the guest runs natively
+(sys_gammaos_azahar_nano_jit_warm_nce=1 keeps it; the saved lists are still added to).
+
+The clock read (svc 0x28, GetSystemTick) is answered in the guest: each site is patched to a branch
+to its own trampoline (0x12000-0x90000, below the guest's lowest page), which calls a small AArch32
+routine at 0x10000 (gammaosnext's inproc-clock.S, its words in kInprocClockWords): the stretch's
+base plus CNTVCT ticks scaled to the emulated clock. A read past the core's next event goes back to
+the emulator as the guest's own system call. GammaOS on the RG52 Mini, Sonic Generations with the
+frame limit off: 129 % with every clock read a stop, 226 % with this, 207 % on the recompiler.
+sys_gammaos_azahar_nano_nce_clock=0 turns it off.
+
+Brought: the in-process path only. GammaOS's 32-bit helper process is its Android build and is not
+built here; without the prctl (an older kernel) or with the low 4 GiB of the process in use, the
+recompiler runs everything as before ("native: no in-process mode in this kernel" in the log). Left
+out of ARM_Dynarmic::RunNative: what only the helper answers without a stop (mutexes, events,
+address arbiters, sleeps; in-process each is a system call stop, as in GammaOS's in-process mode)
+and what our tree lacks (the direct write pages, the wait trace, the ArbitrateAddress statistics).
+GammaOS's view code (FastmemView, FastmemBatch) replaces 000's: it notes changed pages for the native
+view, and its batches are per thread (the GPU worker changes views too).
+
+On unless switched off: sys_gammaos_azahar_nano_nce=0 in the environment (=1 on). No title is
+off by itself. The Luigi's Mansion remake (2018) showed a black screen first seen with native
+execution; gammaosnext found the cause on 2026-12-18 in the async GPU in mode 3 (interrupts
+raised at submit, the default on Mali), not in native execution: the game used the output of a
+transfer the GPU worker had not run yet, and a guest that runs faster than the worker took a
+path with a null command buffer. azahar-patch-054 holds the output of queued GPU work until the
+worker ran it (GammaOS has no title exception for it either).
+
+diff --git a/src/common/gammaos_ledger.h b/src/common/gammaos_ledger.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..429b03e8b1c973dd9dae208fdc18aa5ca1060412
+--- /dev/null
++++ b/src/common/gammaos_ledger.h
+@@ -0,0 +1,80 @@
++// GammaOS: where the emulation thread's host time goes between two refreshes, for the line
++// written when a refresh comes late (sys.gammaos.azahar_nano.svc_stats=1). Emulation thread only.
++#pragma once
++
++#include <array>
++#include <chrono>
++#include "common/common_types.h"
++
++namespace GammaLedger {
++
++struct Sums {
++    u64 cores_ns = 0;   ///< inside the emulated cores' run calls (holds the three below)
++    u64 native_ns = 0;  ///< of that: waiting for stretches of guest code on the host CPU
++    u64 calls_ns = 0;   ///< of that: system calls made from native execution
++    u64 slept_ns = 0;   ///< the frame limiter's sleeps
++    u64 loop_ns = 0;    ///< inside the system's run loop calls (holds the cores)
++    u32 loops = 0;
++    u32 core_runs = 0;
++    u64 recompiler_ns = 0; ///< recompiler runs after a native stop
++    u64 bind_ns = 0;       ///< bringing the helper's view up to date
++    u32 recompiler_runs = 0;
++    u32 stretches = 0;
++    u32 calls = 0;
++};
++
++inline Sums g;
++/// The sums of the refreshes since the last two second report (core.cpp's 'emulated time' line).
++inline Sums total;
++
++inline void AddToTotal(const Sums& s) {
++    total.cores_ns += s.cores_ns;
++    total.native_ns += s.native_ns;
++    total.calls_ns += s.calls_ns;
++    total.slept_ns += s.slept_ns;
++    total.loop_ns += s.loop_ns;
++    total.loops += s.loops;
++    total.core_runs += s.core_runs;
++    total.recompiler_ns += s.recompiler_ns;
++    total.bind_ns += s.bind_ns;
++    total.recompiler_runs += s.recompiler_runs;
++    total.stretches += s.stretches;
++    total.calls += s.calls;
++}
++
++/// Emulated time each guest thread ran (ticks, by thread id) and each core ran a thread,
++/// summed between two statistics lines: the same view as azahar-rf's frame log gives
++/// ("emulated cores busy", "threads <id> <ms>").
++inline std::array<u64, 128> thread_ticks{};
++inline std::array<u64, 4> core_busy_ticks{};
++
++inline void NoteSlice(u32 core, u32 thread_id, s64 ticks) {
++    if (ticks > 0) {
++        thread_ticks[thread_id & 127] += static_cast<u64>(ticks);
++        core_busy_ticks[core & 3] += static_cast<u64>(ticks);
++    }
++}
++
++/// A word of the guest's memory followed for the statistics (sys.gammaos.azahar_nano.watch_word,
++/// hex; 0: none): when it last changed, on the emulated clock, and how often.
++inline u32 watch_address = 0, watch_value = 0, watch_changes = 0;
++inline s64 watch_changed_at = 0;
++
++/// Until when (emulated ticks of the core that noted it) the cores take turns in short slices:
++/// set when a thread starts waiting for a mutex that a running thread of another core holds.
++/// On the console the two run side by side and the wait lasts as long as the holder keeps the
++/// mutex; with the cores taking turns in slices of up to 4.27 ms it lasted a slice or several.
++inline s64 short_turns_until = 0;
++inline u32 short_turns_asked = 0;
++/// When (emulated ticks) a core last used up its whole turn in guest code without a system
++/// call: computing, or spinning on something another core is to deliver.
++inline s64 whole_turn_at = 0;
++inline bool on = false;
++
++inline u64 Now() {
++    return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                                std::chrono::steady_clock::now().time_since_epoch())
++                                .count());
++}
++
++} // namespace GammaLedger
+diff --git a/src/core/CMakeLists.txt b/src/core/CMakeLists.txt
+index 55c8a25329f406bc81de20d4e9053cf675f2e358..9a334b437446dbcbbee4f2d5c4cda1cbb4b7a990 100644
+--- a/src/core/CMakeLists.txt
++++ b/src/core/CMakeLists.txt
+@@ -555,6 +555,9 @@ if ("x86_64" IN_LIST ARCHITECTURE OR "arm64" IN_LIST ARCHITECTURE)
+     target_sources(citra_core PRIVATE
+         arm/dynarmic/arm_dynarmic.cpp
+         arm/dynarmic/arm_dynarmic.h
++        arm/native/native_link.cpp
++        arm/native/native_link.h
++        arm/native/native_shared.h
+         arm/dynarmic/arm_dynarmic_cp15.cpp
+         arm/dynarmic/arm_dynarmic_cp15.h
+         arm/dynarmic/arm_exclusive_monitor.cpp
+diff --git a/src/core/arm/dynarmic/arm_dynarmic.cpp b/src/core/arm/dynarmic/arm_dynarmic.cpp
+index 2f5daf962cf125c1c768b21cde7f084c9856e8c6..e631e2aaa4c9d836741e250c884568a4a3318f65 100644
+--- a/src/core/arm/dynarmic/arm_dynarmic.cpp
++++ b/src/core/arm/dynarmic/arm_dynarmic.cpp
+@@ -11,11 +11,13 @@
+ #include <unordered_map>
+ #include <vector>
+ #include <sys/system_properties.h>
++#include "common/gammaos_ledger.h"
+ #include <dynarmic/interface/A32/a32.h>
+ #include <dynarmic/interface/optimization_flags.h>
+ #include "common/assert.h"
+ #include "common/gammaos_tweak.h"
+ #include "common/microprofile.h"
++#include "core/arm/native/native_link.h"
+ #include "core/arm/dynarmic/arm_dynarmic.h"
+ #include "core/arm/dynarmic/arm_dynarmic_cp15.h"
+ #include "core/arm/dynarmic/arm_exclusive_monitor.h"
+@@ -39,6 +41,12 @@ constexpr u32 SIGTRAP = 5;
+ #endif
+ 
+ namespace Core {
++// What native execution charged each core, and its stretches by host time (under 20 us, 100 us,
++// 1 ms, 5 ms, longer): how many and their host time in ns.
++std::array<u64, 4> gamma_native_ticks{};
++u64 gamma_native_wall_ticks = 0, gamma_native_instructions = 0, gamma_native_spin_ticks = 0;
++std::array<u64, 5> gamma_native_len_count{};
++std::array<u64, 5> gamma_native_len_ns{};
+ 
+ class DynarmicUserCallbacks final : public Dynarmic::A32::UserCallbacks {
+ public:
+@@ -47,7 +55,10 @@ public:
+     ~DynarmicUserCallbacks() = default;
+ 
+     std::optional<std::uint32_t> MemoryReadCode(VAddr vaddr) override {
+-        return memory.Read32OrNullopt(vaddr);
++        // (native execution patches sites in the guest's memory: the program's own
++        // instruction is what gets translated)
++        const auto word = memory.Read32OrNullopt(vaddr);
++        return word ? std::optional<std::uint32_t>{Native::CodeWord(vaddr, *word)} : word;
+     }
+ 
+     // GammaOS debug: histogram of slow-path reads (pages not in the page table), printed every
+@@ -201,9 +212,16 @@ public:
+ 
+     void AddTicks(std::uint64_t ticks) override {
+         parent.GetTimer().AddTicks(ticks);
++        if (parent.short_run_left >= 0) {
++            parent.short_run_left =
++                std::max<s64>(0, parent.short_run_left - static_cast<s64>(ticks));
++        }
+     }
+     std::uint64_t GetTicksRemaining() override {
+         s64 ticks = parent.GetTimer().GetDowncount();
++        if (parent.short_run_left >= 0) {
++            ticks = std::min(ticks, parent.short_run_left);
++        }
+         return static_cast<u64>(ticks <= 0 ? 0 : ticks);
+     }
+     std::uint64_t GetTicksForCode(bool is_thumb, VAddr, std::uint32_t instruction) override {
+@@ -235,7 +253,566 @@ void ARM_Dynarmic::Run() {
+         return;
+     }
+ 
+-    jit->Run();
++    if (!Native::Ready()) {
++        jit->Run();
++        return;
++    }
++    // sys.gammaos.azahar_nano.nce_short_run=0: the recompiler keeps the rest of the slice
++    // after a stop it has to carry the guest over, as before (A/B).
++    static const bool short_runs = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("sys.gammaos.azahar_nano.nce_short_run", v);
++        return v[0] != '0';
++    }();
++    for (;;) {
++        native_gave_up = false;
++        if (RunNative()) {
++            return;
++        }
++        if (!native_gave_up || !short_runs) {
++            jit->Run();
++            return;
++        }
++        // Stops that follow each other within little guest time are a loop over what the
++        // host cannot run: the recompiler stays longer each time.
++        const u64 now = GetTimer().GetTicks();
++        short_run_next = now - short_run_ended_at < 3000
++                             ? std::min<u32>(short_run_next * 2, 1u << 20)
++                             : 256;
++        short_run_left = short_run_next;
++        short_run_halted = false;
++        {
++            // (diagnostic, sys.gammaos.azahar_nano.giveup_log=1: once a second, how often native
++            // execution handed the guest to the recompiler and the host time it ran there)
++            static const bool giveup_log = [] {
++                char v[PROP_VALUE_MAX] = {};
++                __system_property_get("sys.gammaos.azahar_nano.giveup_log", v);
++                return v[0] == '1';
++            }();
++            const u64 t0 = (GammaLedger::on || giveup_log) ? GammaLedger::Now() : 0;
++            jit->Run();
++            if (t0 != 0) {
++                const u64 spent = GammaLedger::Now() - t0;
++                GammaLedger::g.recompiler_ns += spent;
++                GammaLedger::g.recompiler_runs++;
++                if (giveup_log) {
++                    static u64 window_start = 0, runs = 0, ns = 0, longest = 0;
++                    runs++;
++                    ns += spent;
++                    longest = std::max(longest, spent);
++                    const u64 now = t0 + spent;
++                    if (window_start == 0) {
++                        window_start = now;
++                    } else if (now - window_start >= 1000000000ull) {
++                        LOG_INFO(Core_ARM11,
++                                 "native: last second: {} runs in the recompiler, {:.2f} ms there, "
++                                 "longest {:.2f} ms",
++                                 runs, ns / 1e6, longest / 1e6);
++                        window_start = now;
++                        runs = ns = longest = 0;
++                    }
++                }
++            }
++        }
++        short_run_left = -1;
++        short_run_ended_at = GetTimer().GetTicks();
++        if (short_run_halted || GetTimer().GetDowncount() <= 0) {
++            return;
++        }
++    }
++}
++
++// GammaOS: the slice on the host CPU. The recompiler's state stays the one the kernel sees:
++// it is handed to the helper before each stretch of guest code and taken back after it, and
++// a system call is made exactly as the recompiler's callback makes it.
++bool ARM_Dynarmic::RunNative() {
++    if (!Native::Ready()) {
++        return false;
++    }
++    // A thread that computes with short vectors (a vector length or stride in its floating point
++    // status register) stays in the recompiler until it has cleared them: the host CPU has no
++    // short vectors and would compute the first element only (see NATIVE_VECTOR_BITS).
++    if ((jit->Fpscr() & NATIVE_VECTOR_BITS) != 0) {
++        native_gave_up = true;
++        return false;
++    }
++    Native::BeginStretch();
++    if (!Native::Bind(memory, current_page_table)) {
++        Native::EndStretch();
++        return false;
++    }
++    // (the program's code, for the helper to find the status register writes in before any of
++    // it runs)
++    if (const auto process = system.Kernel().GetCurrentProcess(); process && process->codeset) {
++        const auto& text = process->codeset->CodeSegment();
++        Native::WatchCode(text.addr, text.size);
++    }
++    // Host time the guest gets for a tick of the emulated clock. The host runs the guest's
++    // instructions several times faster than the console did, so a tick is charged for more
++    // host time than it lasted there (sys.gammaos.azahar_nano.nce_ns_per_kilotick, then
++    // persist.gammaos.azahar_nano.nce_ns_per_kilotick, default 3000: 3 ns a tick. At 1000 the
++    // guest's work was charged three times over: Luigi's Mansion: Dark Moon's opening cutscene
++    // made 22 frames a second in emulated time against 55 at 3000 on the RP Duo Lite, and the
++    // RG DS has run 3000 as its setting.)
++    static const u64 ns_per_kilotick = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("sys.gammaos.azahar_nano.nce_ns_per_kilotick", v);
++        if (v[0] == 0) {
++            __system_property_get("persist.gammaos.azahar_nano.nce_ns_per_kilotick", v);
++        }
++        const long n = std::atol(v);
++        return static_cast<u64>(n > 0 ? n : 3000);
++    }();
++    native_running = true;
++    native_halt = false;
++    bool ran = false;
++    for (;;) {
++        const s64 left = GetTimer().GetDowncount();
++        // (a GPU interrupt the worker has for the guest ends the slice: the core's loop hands it
++        // over now, not when the slice's stretches are done)
++        if (left <= 0 || native_halt || Native::TakeNudge()) {
++            break;
++        }
++        if (ran && (jit->Fpscr() & NATIVE_VECTOR_BITS) != 0) {
++            // (the last stretch ended inside the guest's short vector code, or a system call
++            // switched to a thread that is in some: the recompiler's from here)
++            native_running = false;
++            native_gave_up = true;
++            return false;
++        }
++        if (ran) {
++            Native::BeginStretch();
++        }
++        // The helper's view before every stretch, not only the first of the slice: a system
++        // call just made may have mapped, unmapped or moved pages, and a page the helper
++        // still had from before would be other memory than the emulator's.
++        {
++            const u64 t0 = GammaLedger::on && ran ? GammaLedger::Now() : 0;
++            if (ran && !Native::Bind(memory, current_page_table)) {
++                break;
++            }
++            if (t0 != 0) {
++                GammaLedger::g.bind_ns += GammaLedger::Now() - t0;
++            }
++        }
++        NativeContext& ctx = Native::Context();
++        const auto& regs = jit->Regs();
++        std::copy(regs.begin(), regs.end(), ctx.r);
++        ctx.cpsr = jit->Cpsr();
++        ctx.fpscr = jit->Fpscr();
++        ctx.thread_ro = cp15_state.cp15_thread_uro;
++        ctx.thread_rw = cp15_state.cp15_thread_uprw;
++        std::memcpy(ctx.d, jit->ExtRegs().data(), sizeof(ctx.d));
++
++        // A pure spin: the last stretch of this core ran to its budget and stopped with every
++        // register as at the stop before, so the guest goes round a loop that can only end
++        // when another thread writes memory. On the console such a wait costs nothing but
++        // power; here every emulated millisecond of it took host time from the very thread
++        // it waits for. It is given a few microseconds to look again, and the whole of the
++        // turn is charged, as the console's clock would run on.
++        // sys.gammaos.azahar_nano.nce_spin=0: spins run in full as before.
++        static const bool spin_skip = [] {
++            char v[PROP_VALUE_MAX] = {};
++            __system_property_get("sys.gammaos.azahar_nano.nce_spin", v);
++            return v[0] != '0';
++        }();
++        struct SpinState {
++            std::array<u32, 16> r{};
++            u32 cpsr = 0;
++            bool have = false, spinning = false;
++        };
++        static std::array<SpinState, 4> spins{};
++        SpinState& spin = spins[GetID() & 3];
++        const bool short_look = spin_skip && spin.spinning;
++        // Where stretches are charged by the instructions they ran, the host time a charged tick
++        // took is measured (learned_ns_per_tick, below) and the budget is the ticks left at that
++        // rate: a stretch then ends near the next event. At the fixed rate a host that ran the
++        // guest faster than the rate assumed ended most stretches by its timer signal long
++        // before their ticks were used (Luigi's Mansion: Dark Moon's cutscene on the RP Duo Lite:
++        // about 7000 such stops a second, a third of all the helper's time spent in the
++        // kernel's signal delivery).
++        static double learned_ns_per_tick = 0.0;
++        const double ns_per_tick =
++            learned_ns_per_tick > 0.0 ? learned_ns_per_tick : ns_per_kilotick / 1000.0;
++        const u64 budget = short_look ? 4000
++                                      : std::max<u64>(20000, static_cast<u64>(
++                                                                 static_cast<double>(left) *
++                                                                 ns_per_tick));
++        // (sys.gammaos.azahar_nano.nce_exact=1: the stretch ends when it has run as many
++        // instructions as there are ticks left to the next event, the helper's counter armed
++        // to stop it there; the time budget stays as a guard four times as long. Charged by
++        // the instructions run. Off by default until measured.)
++        static const int exact_mode = [] {
++            char v[PROP_VALUE_MAX] = {};
++            __system_property_get("sys.gammaos.azahar_nano.nce_exact", v);
++            return v[0] == '1' ? 1 : v[0] == '2' ? 2 : 0;
++        }();
++        // (=2: only on a core whose last stretch ran to its budget: a guest that computes or
++        // waits in a loop without a system call. Charged by the instructions it ran but stopped
++        // by host time, such a stretch ran on well past the core's next event (a host budget
++        // of 20 us at least is 40 to 60 thousand instructions of a tight loop): Donkey Kong
++        // Country Returns 3D's threads wait on each other in a loop, and the waiting one was
++        // charged for each whole stretch, so the game's frames ran over 33 ms in emulated time
++        // (26 frames a second with uneven pacing against 29.9 steady). A stretch that ends at a
++        // system call, most of them, needs no counter.)
++        static std::array<bool, 4> last_preempted{};
++        const bool exact = exact_mode == 1 || (exact_mode == 2 && last_preempted[GetID() & 3]);
++        u32 work_limit = 0;
++        u64 run_budget = budget;
++        if (exact && !short_look) {
++            static const u64 exact_ticks_per_kiloinstr = [] {
++                char v[PROP_VALUE_MAX] = {};
++                __system_property_get("sys.gammaos.azahar_nano.nce_ticks_per_kiloinstr", v);
++                const long n = std::atol(v);
++                return static_cast<u64>(n > 0 ? n : 1000);
++            }();
++            const u64 instructions = static_cast<u64>(left) * 1000 / exact_ticks_per_kiloinstr;
++            work_limit = static_cast<u32>(std::clamp<u64>(instructions, 256, 0x7FFFFFFF));
++            run_budget = budget * 4;
++        }
++        // (the clock as the stretch begins, for the reads the helper answers in it)
++        const u64 clock_base = GetTimer().GetTicks();
++        // A read answered in the helper never gives a time past the core's next event, as the
++        // console's clock never passes an event that has not fired. Answered from host time at
++        // the learned rate, a stretch the host held for 12 ms let a guest that polls the clock
++        // see 60 emulated ms pass, and the core's clock followed it past three refreshes
++        // (Xenoblade Chronicles 3D at 3x after a state load: frames over 41.8 ms 2, 9, 6 with
++        // the bound against 15, 9, 10 without; Luigi's Mansion: Dark Moon's opening cutscene
++        // 59.8 frames a second either way). sys.gammaos.azahar_nano.nce_clock_cap=0: unbound.
++        static const bool clock_cap = [] {
++            char v[PROP_VALUE_MAX] = {};
++            __system_property_get("sys.gammaos.azahar_nano.nce_clock_cap", v);
++            return v[0] != '0';
++        }();
++        // A guest that waits by reading the clock in a tight loop is inside the helper's answer
++        // nearly all the time, where a stop request is dropped: with the bound the clock stood
++        // still at the next event while request after request was let go, so the loop could
++        // not end and the event could not fire (Resident Evil Revelations waits for its frame
++        // time that way: 8 frames a second at full emulated speed against 30, with 3.4 to 6
++        // requests let go a stretch; Kirby: Planet Robobot 0.01, Luigi's Mansion: Dark Moon
++        // 0.02 to 0.2). Seen as more requests let go than stretches run, over 256 stretches:
++        // from then on the clock runs unbound for this game, so the loop sees its time pass.
++        static bool polling_guest = false;
++        if (clock_cap && !polling_guest) {
++            static u32 stretches = 0, let_go_before = Native::StopsLetGo();
++            if (++stretches >= 256) {
++                const u32 let_go = Native::StopsLetGo();
++                if (let_go >= let_go_before && let_go - let_go_before > stretches) {
++                    polling_guest = true;
++                    LOG_INFO(Core_ARM11, "native: the guest polls the clock ({} stop requests let go in {} "
++                             "stretches), the clock runs unbound from here", let_go - let_go_before, stretches);
++                }
++                let_go_before = let_go;
++                stretches = 0;
++            }
++        }
++        const bool clock_bound = clock_cap && !polling_guest;
++        Native::SetClock(clock_base, ns_per_tick,
++                         clock_bound ? clock_base + static_cast<u64>(std::max<s64>(left, 0)) : ~0ull);
++        // (a sleep may be answered in the helper only inside the clock's bound and when no other
++        // thread of this core could run in its place)
++        Native::SetSleepAlone(clock_bound && !system.Kernel().GetThreadManager(GetID()).HaveReadyThreads());
++        // Counted: every stretch (nce_count=1), or by default the ones likely to be long: the
++        // one before on this core ran 30 us or more, or to its budget. A long stretch is where
++        // host time holds the most besides the guest's work (signals, time off the CPU); the
++        // short ones, most of them ended by a system call, are charged host time at the rate
++        // the counted ones measured.
++        static std::array<u64, 4> last_stretch_ns{};
++        static std::array<bool, 4> last_ran_out{};
++        const int count_mode = Native::CountMode();
++        const bool count_this =
++            count_mode == 1 ||
++            (count_mode == 2 && (last_stretch_ns[GetID() & 3] >= 30000 || last_ran_out[GetID() & 3]));
++        // (dArkOS: no helper, so no mutexes, events or arbiters answered outside the emulator:
++        // in-process every such call is a stop, as GammaOS's in-process mode does)
++        const Native::Stop stop = Native::Run(run_budget, work_limit, count_this);
++        last_stretch_ns[GetID() & 3] = stop.nanoseconds;
++        last_ran_out[GetID() & 3] = stop.reason == NATIVE_STOP_PREEMPT;
++        last_preempted[GetID() & 3] = stop.reason == NATIVE_STOP_PREEMPT;
++        if (stop.reason == NATIVE_STOP_BROKEN) {
++            break;
++        }
++        ran = true;
++        std::copy(std::begin(ctx.r), std::end(ctx.r), jit->Regs().begin());
++        jit->SetCpsr(ctx.cpsr);
++        jit->SetFpscr(ctx.fpscr);
++        cp15_state.cp15_thread_uprw = ctx.thread_rw;
++        std::memcpy(jit->ExtRegs().data(), ctx.d, sizeof(ctx.d));
++        // The time measured holds the way into the guest and back out (a signal, for now)
++        // on top of what the guest ran: the shortest stretch seen lately stands for that
++        // and is not charged. A thread that only polls would otherwise be charged a
++        // thousand times what it ran and keep every other thread of its core from running.
++        // A stretch that ends in a fault carries a longer way out (a signal in the helper, the
++        // report, the way back): it has a shortest time of its own.
++        static u64 overhead_ns = ~0ull, fault_overhead_ns = ~0ull;
++        u64& way_ns = stop.reason == NATIVE_STOP_FAULT ? fault_overhead_ns : overhead_ns;
++        way_ns = std::min(way_ns + 1, stop.nanoseconds);
++        const u64 guest_ns = stop.nanoseconds - way_ns;
++        // Charged by the guest's work where the host counts it, as the recompiler charges:
++        // instructions run (less the fewest a stretch was seen to take: the way in and out),
++        // at sys.gammaos.azahar_nano.nce_ticks_per_kiloinstr cycles a thousand (default 1000:
++        // one cycle each, which most entries of the recompiler's cycle table are), and the
++        // timer turns cycles into time at the clock the title runs at (a third at 804 MHz).
++        // Charged by host time, a guest loop that waits (a spin on another core's result, a
++        // wait for the next refresh) made emulated time run no faster than the host's clock,
++        // where the recompiler, charging its few cycles an instruction, lets it run three
++        // times ahead: the spin cost the host its real duration. Host time where the kernel
++        // gives no counter; sys.gammaos.azahar_nano.nce_count=0: host time always.
++        static const u64 ticks_per_kiloinstr = [] {
++            char v[PROP_VALUE_MAX] = {};
++            __system_property_get("sys.gammaos.azahar_nano.nce_ticks_per_kiloinstr", v);
++            const long n = std::atol(v);
++            return static_cast<u64>(n > 0 ? n : 1000);
++        }();
++        static u64 fewest = ~0ull;
++        // (an uncounted stretch: host time, at the rate counted stretches measured when there
++        // are any, else at the fixed rate)
++        u64 charge = Native::CountMode() != 0 && learned_ns_per_tick > 0.0
++                         ? 40 + static_cast<u64>(static_cast<double>(guest_ns) / learned_ns_per_tick)
++                         : 40 + guest_ns * 1000 / ns_per_kilotick;
++        Core::gamma_native_wall_ticks += charge;
++        if (stop.instructions != 0) {
++            fewest = std::min<u64>(fewest + 1, stop.instructions);
++            charge = 40 + (stop.instructions - fewest) * ticks_per_kiloinstr / 1000;
++            // A counted stretch is charged at most what its host time gives at the fixed rate.
++            // A stretch is stopped by host time, so a guest that waits in a loop runs on past
++            // the core's next event at the host's speed, several instructions a nanosecond, and
++            // every one was charged: Donkey Kong Country Returns 3D's threads wait on each other
++            // that way, were charged 40 to 60 thousand instructions a stretch, and its frames ran
++            // over 33 ms in emulated time (26 frames a second with uneven pacing at 2x, 29.9
++            // steady by host time or by the recompiler). The count stays where it is the smaller:
++            // a stretch whose host time holds signals and time off the CPU besides the guest's
++            // work (Luigi's Mansion: Dark Moon's opening ran some 4 points slower by host time).
++            // sys.gammaos.azahar_nano.nce_charge_min=0: the count alone, as before.
++            static const bool charge_min = [] {
++                char v[PROP_VALUE_MAX] = {};
++                __system_property_get("sys.gammaos.azahar_nano.nce_charge_min", v);
++                return v[0] != '0';
++            }();
++            if (charge_min) {
++                charge = std::min<u64>(charge, 40 + guest_ns * 1000 / ns_per_kilotick);
++            }
++            Core::gamma_native_instructions += stop.instructions - fewest;
++            // (the rate the budget uses: host time per charged tick of stretches that ran
++            // long enough to tell, averaged over the last few dozen, kept between a fifth of a
++            // nanosecond and twenty)
++            if (!short_look && charge > 2000 && guest_ns > 10000) {
++                const double sample = static_cast<double>(guest_ns) / static_cast<double>(charge - 40);
++                const double blended =
++                    learned_ns_per_tick > 0.0 ? learned_ns_per_tick * 0.97 + sample * 0.03 : sample;
++                learned_ns_per_tick = std::clamp(blended, 0.2, 20.0);
++            }
++        }
++        {
++            // (the spin's state: only a stop by the budget with the same registers counts)
++            bool same = false;
++            if (stop.reason == NATIVE_STOP_PREEMPT) {
++                // (r15 may stand on any instruction of the loop: within 32 bytes counts as
++                // the same place)
++                const u32 pc_gap = ctx.r[15] > spin.r[15] ? ctx.r[15] - spin.r[15]
++                                                          : spin.r[15] - ctx.r[15];
++                same = spin.have && spin.cpsr == ctx.cpsr && pc_gap < 32 &&
++                       std::equal(std::begin(ctx.r), std::begin(ctx.r) + 15, spin.r.begin());
++                std::copy(std::begin(ctx.r), std::end(ctx.r), spin.r.begin());
++                spin.cpsr = ctx.cpsr;
++                spin.have = true;
++            } else {
++                spin.have = false;
++            }
++            if (short_look && same) {
++                // Still going round: the rest of the turn passes.
++                charge = static_cast<u64>(std::max<s64>(left, 40));
++                Core::gamma_native_spin_ticks += charge;
++            }
++            spin.spinning = same;
++        }
++        // A clock read the helper answered in the stretch gave out a time the guest has seen:
++        // the clock goes on from at least there.
++        // The sleeps the helper answered passed on the emulated clock as a sleeping thread's
++        // time does, whatever the CPU clock: they are added as clock ticks below, and left out
++        // of what the clock reads gave out (every answer after a sleep includes it).
++        const u64 slept = Native::ClockSlept();
++        if (const u64 given = Native::ClockGiven(); given > clock_base + slept) {
++            charge = std::max<u64>(charge, given - clock_base - slept);
++        }
++        GetTimer().AddTicks(charge);
++        Core::gamma_native_ticks[GetID() & 3] += charge;
++        if (GammaLedger::watch_address != 0) [[unlikely]] {
++            const u32 value = memory.Read32(GammaLedger::watch_address);
++            if (value != GammaLedger::watch_value) {
++                GammaLedger::watch_value = value;
++                GammaLedger::watch_changed_at = static_cast<s64>(GetTimer().GetTicks());
++                GammaLedger::watch_changes++;
++            }
++        }
++        GammaLedger::g.native_ns += stop.nanoseconds;
++        GammaLedger::g.stretches++;
++        {
++            const u64 ns = stop.nanoseconds;
++            const std::size_t bin =
++                ns < 20'000 ? 0 : ns < 100'000 ? 1 : ns < 1'000'000 ? 2 : ns < 5'000'000 ? 3 : 4;
++            Core::gamma_native_len_count[bin]++;
++            Core::gamma_native_len_ns[bin] += ns;
++        }
++
++        // (while native execution is being brought up: which calls are made, and what the
++        // guest is running where it has to be stopped)
++        static std::array<u32, 256> call_counts{};
++        static u32 stops_seen = 0, calls_seen = 0;
++        // The last stretches, for the report when the guest goes wrong: core, what stopped
++        // it, where, a call's arguments and what it gave back.
++        struct Trail {
++            u64 ticks;
++            u32 core, reason, value, pc, lr, sp, in[4], out[2];
++        };
++        static std::array<Trail, 96> trail{};
++        static u32 trail_at = 0;
++        Trail& step = trail[trail_at++ % trail.size()];
++        step = Trail{GetTimer().GetTicks(), static_cast<u32>(GetID()), stop.reason, stop.value, ctx.r[15],
++                     ctx.r[14], ctx.r[13], {ctx.r[0], ctx.r[1], ctx.r[2], ctx.r[3]}, {0, 0}};
++        if (stop.reason == NATIVE_STOP_SVC) {
++            call_counts[stop.value & 0xFF]++;
++            if (++calls_seen % 30000 == 0) {
++                std::string top;
++                for (int k = 0; k < 6; k++) {
++                    const auto best = std::max_element(call_counts.begin(), call_counts.end());
++                    top += fmt::format(" {:02X}:{}", best - call_counts.begin(), *best);
++                    *best = 0;
++                }
++                call_counts.fill(0);
++                LOG_INFO(Core_ARM11, "native: calls made most of the last 30000:{}", top);
++            }
++            if (GammaLedger::on) {
++                const u64 call_t0 = GammaLedger::Now();
++                cb->CallSVC(stop.value);
++                GammaLedger::g.calls_ns += GammaLedger::Now() - call_t0;
++                GammaLedger::g.calls++;
++            } else {
++                cb->CallSVC(stop.value);
++            }
++            step.out[0] = jit->Regs()[0];
++            step.out[1] = jit->Regs()[1];
++            continue;
++        }
++        if (stop.reason == NATIVE_STOP_PREEMPT) {
++            GammaLedger::whole_turn_at = static_cast<s64>(GetTimer().GetTicks());
++            if (++stops_seen % 4000 == 0) {
++                const u32 pc = ctx.r[15] & ~3u;
++                std::string words;
++                for (u32 a = pc - 16; a <= pc + 16; a += 4) {
++                    words += fmt::format(" {:08X}", memory.Read32(a));
++                }
++                LOG_INFO(Core_ARM11,
++                         "native: stopped at {:08X} (lr {:08X}, cpsr {:08X}, r0-r3 {:08X} {:08X} "
++                         "{:08X} {:08X}), code from 16 bytes before:{}",
++                         ctx.r[15], ctx.r[14], ctx.cpsr, ctx.r[0], ctx.r[1], ctx.r[2], ctx.r[3], words);
++            }
++            continue; // (the loop ends by the downcount)
++        }
++        if (stop.reason == NATIVE_STOP_VECTOR) {
++            // Short vector code the helper has no rewritten copy of, the first few times: for
++            // the list of code that needs one.
++            static int told_vector = 0;
++            if (told_vector++ < 6) {
++                std::string words;
++                const u32 from = ctx.r[15] & ~3u;
++                for (u32 a = from; a < from + 48; a += 4) {
++                    words += fmt::format(" {:08X}", Native::CodeWord(a, memory.Read32(a)));
++                }
++                LOG_INFO(Core_ARM11,
++                         "native: short vector code at {:08X} left to the recompiler (status register "
++                         "{:08X}); code from there:{}",
++                         ctx.r[15], ctx.fpscr, words);
++            }
++        }
++        if (stop.reason == NATIVE_STOP_OTHER) {
++            // What the host would not run, the first few times: for the list of instructions
++            // that need a path of their own.
++            static int told_other = 0;
++            if (told_other++ < 6) {
++                const bool thumb = (ctx.cpsr & 0x20) != 0;
++                LOG_INFO(Core_ARM11,
++                         "native: signal {} at {:08X} ({}), instruction {:08X}, the one before {:08X}",
++                         stop.value, ctx.r[15], thumb ? "Thumb" : "ARM",
++                         Native::CodeWord(ctx.r[15] & ~3u, memory.Read32(ctx.r[15] & ~3u)),
++                         memory.Read32((ctx.r[15] & ~3u) - 4));
++            }
++        }
++        if (ctx.r[15] < 0x1000) {
++            // (bring-up: the guest jumped to nothing: the code it came from, as memory has it)
++            static int told = 0;
++            if (told++ < 3) {
++                std::string words;
++                const u32 from = (ctx.r[14] & ~3u) - 64;
++                for (u32 a = from; a < from + 80; a += 4) {
++                    const u32 raw = memory.Read32(a);
++                    words += fmt::format(" {:08X}{}", raw, Native::CodeWord(a, raw) != raw ? "*" : "");
++                }
++                std::string steps;
++                for (u32 k = 0; k < trail.size(); k++) {
++                    const Trail& t = trail[(trail_at + k) % trail.size()];
++                    steps += fmt::format("\n  t {} core {} stop {} {:X} pc {:08X} lr {:08X} sp {:08X} r0-3 {:08X} "
++                                         "{:08X} {:08X} {:08X} -> {:08X} {:08X}",
++                                         t.ticks, t.core, t.reason, t.value, t.pc, t.lr, t.sp, t.in[0],
++                                         t.in[1], t.in[2], t.in[3], t.out[0], t.out[1]);
++                }
++                LOG_ERROR(Core_ARM11, "native: the last stretches (oldest first):{}", steps);
++                // What the emulator's own memory holds where the guest read its way to nothing:
++                // the object in r0 or r4, the table its first word points at.
++                for (const u32 object : {ctx.r[0], ctx.r[4]}) {
++                    const u32 table = memory.Read32(object);
++                    std::string row;
++                    for (u32 a = table; a < table + 0x30; a += 4) {
++                        row += fmt::format(" {:08X}", memory.Read32(a));
++                    }
++                    LOG_ERROR(Core_ARM11,
++                              "native: object {:08X}: first words {:08X} {:08X} {:08X} {:08X}; table at "
++                              "{:08X} as the emulator's memory has it:{}",
++                              object, table, memory.Read32(object + 4), memory.Read32(object + 8),
++                              memory.Read32(object + 12), table, row);
++                }
++                LOG_ERROR(Core_ARM11,
++                          "native: the guest is at {:08X} (lr {:08X} sp {:08X} r0-r3 {:08X} {:08X} {:08X} "
++                          "{:08X} r12 {:08X}, stop {} value {:08X}); code from {:08X} (* = a patched call "
++                          "site):{}",
++                          ctx.r[15], ctx.r[14], ctx.r[13], ctx.r[0], ctx.r[1], ctx.r[2], ctx.r[3], ctx.r[12],
++                          stop.reason, stop.value, from, words);
++            }
++        }
++        if (stop.reason == NATIVE_STOP_FAULT) {
++            // (measuring: which memory the view leaves out that the guest keeps touching, and
++            // from which code)
++            static std::unordered_map<u32, u32> by_page, by_pc;
++            static u32 seen = 0;
++            by_page[stop.value >> 12]++;
++            by_pc[ctx.r[15]]++;
++            if (++seen % 16384 == 0) {
++                const auto top = [](std::unordered_map<u32, u32>& from, int n, u32 shift) {
++                    std::vector<std::pair<u32, u32>> all(from.begin(), from.end());
++                    std::sort(all.begin(), all.end(),
++                              [](const auto& a, const auto& b) { return a.second > b.second; });
++                    std::string text;
++                    for (int k = 0; k < n && k < static_cast<int>(all.size()); k++) {
++                        text += fmt::format(" {:08X}:{}", all[k].first << shift, all[k].second);
++                    }
++                    text += fmt::format(" ({} in all)", all.size());
++                    from.clear();
++                    return text;
++                };
++                LOG_INFO(Core_ARM11, "native: the last 16384 faults by page:{}", top(by_page, 12, 12));
++                LOG_INFO(Core_ARM11, "native: the last 16384 faults by code address:{}",
++                         top(by_pc, 10, 0));
++            }
++        }
++        // An access the helper's view does not allow, or an instruction the host does not
++        // run: the recompiler carries the guest over it (see Run).
++        native_running = false;
++        native_gave_up = true;
++        return false;
++    }
++    native_running = false;
++    Native::EndStretch();
++    return ran;
+ }
+ 
+ void ARM_Dynarmic::Step() {
+@@ -347,7 +924,11 @@ void ARM_Dynarmic::LoadContext(const ThreadContext& ctx) {
+ }
+ 
+ void ARM_Dynarmic::PrepareReschedule() {
++    if (native_running) {
++        native_halt = true;
++    }
+     if (jit->IsExecuting()) {
++        short_run_halted = true;
+         jit->HaltExecution();
+     }
+ }
+@@ -360,6 +941,10 @@ void ARM_Dynarmic::ClearInstructionCache() {
+ 
+ void ARM_Dynarmic::InvalidateCacheRange(u32 start_address, std::size_t length) {
+     jit->InvalidateCacheRange(start_address, length);
++    // (the same for the host CPU where the code runs natively; once is enough for all cores)
++    if (GetID() == 0) {
++        Native::CodeChanged(start_address, static_cast<u32>(length));
++    }
+ }
+ 
+ void ARM_Dynarmic::ClearExclusiveState() {
+diff --git a/src/core/arm/dynarmic/arm_dynarmic.h b/src/core/arm/dynarmic/arm_dynarmic.h
+index de392347ba26f22dcd6ae1b5cb2baa9b130a2bd7..0ba0b6520f7125f6d140602cd4b096c4f1662acb 100644
+--- a/src/core/arm/dynarmic/arm_dynarmic.h
++++ b/src/core/arm/dynarmic/arm_dynarmic.h
+@@ -84,6 +84,20 @@ private:
+     std::unique_ptr<Dynarmic::A32::Jit> MakeJit();
+ 
+     u32 fpexc = 0;
++    /// GammaOS, native execution (core/arm/native): runs the slice on the host CPU. False
++    /// where it cannot (the slice is then recompiled as before).
++    bool RunNative();
++    bool native_running = false;
++    bool native_halt = false;
++    // Native execution met something the host does not run (an access outside its view, an
++    // instruction): the recompiler carries the guest over it for a short run and native
++    // execution goes on in the same slice. The run doubles while such stops follow each other
++    // closely (a loop over memory the host cannot touch), up to the whole slice.
++    bool native_gave_up = false;
++    bool short_run_halted = false;
++    s64 short_run_left = -1;
++    u32 short_run_next = 256;
++    u64 short_run_ended_at = 0;
+     CP15State cp15_state;
+     Core::DynarmicExclusiveMonitor& exclusive_monitor;
+ 
+diff --git a/src/core/arm/native/native_link.cpp b/src/core/arm/native/native_link.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..1080c3c7f5151a16612b4785c1c017e876b0fd03
+--- /dev/null
++++ b/src/core/arm/native/native_link.cpp
+@@ -0,0 +1,1849 @@
++// GammaOS: native execution of the guest's ARM code, the emulator's end.
++
++#include <algorithm>
++#include <array>
++#include <cstddef>
++#include <cstdlib>
++#include <atomic>
++#include <cerrno>
++#include <cstdio>
++#include <cstring>
++#include <ctime>
++#include <string>
++#include <thread>
++#include <unordered_map>
++#include <vector>
++#include <fcntl.h>
++#include <linux/futex.h>
++#include <linux/perf_event.h>
++#include <signal.h>
++#include <sys/mman.h>
++#include <sys/prctl.h>
++#include <sys/syscall.h>
++#include <sys/system_properties.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
++#include "common/gammaos_ledger.h"
++#include "common/logging/log.h"
++#include "core/arm/native/native_link.h"
++#include "core/memory.h"
++
++namespace Memory {
++extern std::atomic<u64> g_fastmem_page_calls;
++}
++
++// In-process native execution (see "In the emulator's own process" below): the emulation
++// thread enters the guest through the kernel's PR_RG52_NCE_RUN with the guest's floating point
++// registers loaded, and stores them back when the guest stops.
++//   long gamma_nce_enter(void* run, u64* d, u64 fpsr, u64 fpcr, u32* fpscr_out, u64 option)
++// d: the guest's D0-D15 (V0-V7 here); fpsr/fpcr: its FPSCR split as the host keeps it. The
++// thread's own FPCR and FPSR, D8-D15 and x19-x22 are kept and put back.
++extern "C" long gamma_nce_enter(void* run, u64* d, u64 fpsr, u64 fpcr, u32* fpscr_out, u64 option);
++asm(R"(
++    .text
++    .p2align 4
++    .globl gamma_nce_enter
++    .hidden gamma_nce_enter
++    .type gamma_nce_enter, %function
++gamma_nce_enter:
++    stp d8, d9, [sp, #-128]!
++    stp d10, d11, [sp, #16]
++    stp d12, d13, [sp, #32]
++    stp d14, d15, [sp, #48]
++    stp x19, x20, [sp, #64]
++    stp x21, x22, [sp, #80]
++    str x30, [sp, #96]
++    mov x19, x1
++    mov x20, x4
++    mrs x21, fpcr
++    mrs x22, fpsr
++    ldp q0, q1, [x19]
++    ldp q2, q3, [x19, #32]
++    ldp q4, q5, [x19, #64]
++    ldp q6, q7, [x19, #96]
++    msr fpsr, x2
++    msr fpcr, x3
++    mov x1, x0
++    mov x0, x5
++    mov x2, xzr
++    mov x3, xzr
++    mov x4, xzr
++    mov x8, #167
++    svc #0
++    stp q0, q1, [x19]
++    stp q2, q3, [x19, #32]
++    stp q4, q5, [x19, #64]
++    stp q6, q7, [x19, #96]
++    mrs x1, fpsr
++    mrs x2, fpcr
++    orr w1, w1, w2
++    str w1, [x20]
++    msr fpcr, x21
++    msr fpsr, x22
++    ldr x30, [sp, #96]
++    ldp x21, x22, [sp, #80]
++    ldp x19, x20, [sp, #64]
++    ldp d14, d15, [sp, #48]
++    ldp d12, d13, [sp, #32]
++    ldp d10, d11, [sp, #16]
++    ldp d8, d9, [sp], #128
++    ret
++    .size gamma_nce_enter, .-gamma_nce_enter
++)");
++
++namespace Core::Native {
++
++#ifdef NATIVE_HELPER_EMBEDDED
++// The helper built with this library (see CMakeLists.txt)
++extern const unsigned char helper_image[];
++extern const std::size_t helper_image_size;
++#endif
++
++namespace {
++
++enum class State { Untried, Up, Off };
++State state = State::Untried;
++NativeShared* shared = nullptr;
++pid_t helper = -1;
++std::weak_ptr<Memory::PageTable> bound;
++bool bound_once = false;
++/// Slices in a row that another page table asked for
++u32 others_asked = 0;
++u32 memory_generation = 0;
++std::thread::id emulation_thread;
++Counts counts;
++/// The program's code as WatchCode was told it, and whether the helper has yet to look through it
++u32 g_code_address = 0, g_code_bytes = 0;
++bool g_code_unseen = true;
++u64 g_between_ns = 0, g_between_n = 0, g_short_ns = 0, g_short_n = 0;
++/// (svc_stats: the emulator's time between stretches by what ended the stretch before: the system
++/// call's number, or 0x80 + the stop's reason; and the clock reads answered in the guest)
++std::array<u64, 256> g_after_ns{}, g_after_n{};
++u64 g_clock_answers = 0, g_clock_left = 0;
++
++// ---- In the emulator's own process ----------------------------------------------------------
++// (With a kernel that has the RG52 Mini's prctl interface for it, arch/arm64/kernel/rg52_nce.c;
++// sys.gammaos.azahar_nano.nce_inproc=0 keeps the helper, for tests.) No helper process: the guest's
++// memory is mapped at its own addresses in this process (the low 4 GiB are kept for it), and the
++// emulation thread runs the guest itself through PR_RG52_NCE_RUN, which returns when the guest
++// makes a system call, faults, meets an instruction the host does not run, or is stopped (its time
++// budget, PR_RG52_NCE_KICK from another thread, a signal for the thread). The block the helper
++// would share is kept in this process, so the rest of this file and its callers work as with the
++// helper. A clock read (system call 0x28) is answered in the guest as the helper does it (see
++// "The clock read in the guest" below). Not done here (all left to the emulator, a stop each): the
++// other system calls the helper answers itself (mutexes, events, sleeps, arbitration) and the
++// rewritten copies of short vector code: a write of the floating point status register is patched
++// to an undefined instruction, done here when it sets no vector length, else the recompiler runs
++// the code from the write on.
++constexpr int kPrNceVersion = 0x52474e00, kPrNceRun = 0x52474e01, kPrNceKick = 0x52474e02;
++enum : long { kNceSvc = 1, kNceFault = 2, kNceOther = 3, kNceSignal = 4, kNceBudget = 5, kNceKick = 6 };
++struct NceRun {
++    u32 r[16];
++    u32 cpsr;
++    u32 tpidrurw;
++    u32 tpidruro;
++    u32 exit_value;
++    u64 esr;
++    u64 far;
++    u64 budget_ns;
++    // (kernel interface 2, PR_RG52_NCE_RUN2: the kernel reads the instruction counter and
++    // passes over breakpoints whose condition does not hold)
++    s32 counter_fd;
++    u32 bkpt_passed;
++    u64 instructions;
++};
++static_assert(sizeof(NceRun) == 120, "the kernel's struct rg52_nce_run");
++// (kPrNceRun above: interface 1)
++constexpr u64 kPrNceRun2 = 0x52474e03u;
++long inproc_version = 0;
++/// What a write of the floating point status register is patched to: UDF #0x25A5 (ARM state;
++/// not one of the encodings the kernel takes for its own breakpoints)
++constexpr u32 kFpscrTrap = 0xE7F25AF5u;
++constexpr u64 kLowEnd = 0x100000000ull;
++constexpr u64 kLowStart = 0x10000ull;
++bool inproc = false;
++bool inproc_reserved = false;
++int inproc_ram_fd = -1;
++pid_t inproc_tid = 0;
++int inproc_counter = -2; // the emulation thread's count of its user mode instructions (-1: none)
++std::vector<u32> inproc_pages;                // state of each guest page, as the helper keeps it
++std::unordered_map<u32, u32> inproc_fpscr;    // patched status register writes: address -> word
++
++// The clock read in the guest. Every clock read (svc 0x28, ARM state) the guest makes becomes, the
++// first time it is made, a branch to a trampoline of its own, which goes to the routine below and
++// back behind the call: the guest gets the clock without a stop. Sonic Generations reads the clock
++// some 150 thousand times a second, 96 percent of its system calls, each a stop of 3 to 5 us
++// before. The routine is the helper's native_clock_entry (same answer: the stretch's start and the
++// host counter's ticks since then at clock_mul, at least CLOCK_READ_TICKS past the last answer, at
++// most clock_limit), at fixed addresses below the guest's lowest page, which are this process's
++// own; EL0 reads the virtual counter (CNTKCTL_EL1.EL0VCTEN, set by Linux for the vDSO).
++// sys.gammaos.azahar_nano.nce_clock=0 switches it off, as for the helper.
++constexpr u32 kInprocClockCode = 0x10000u, kInprocClockVars = 0x11000u;
++constexpr u32 kInprocTrampolines = 0x12000u, kInprocTrampolinesEnd = NATIVE_TRAMPOLINES_END;
++constexpr u32 kInprocTrampolineBytes = 32u;
++/// The routine's variables at kInprocClockVars (the helper's ClockVars) and its save area
++struct InprocClockVars {
++    u64 counter_start;
++    u64 base;
++    u64 given;
++    u32 mul;
++    u32 answers;
++    u64 limit;
++    u64 slept;
++    u32 save[6]; // r2-r5, r12, the flags (APSR)
++};
++static_assert(offsetof(InprocClockVars, mul) == 24 && offsetof(InprocClockVars, limit) == 32 &&
++                  offsetof(InprocClockVars, save) == 48,
++              "kInprocClockWords reads this layout");
++/// The routine, ARM state, entered from its trampoline with lr at the trampoline's fourth word;
++/// answers in r0 and r1, every other register and flag as the guest left it, no stack. An answer
++/// that would pass clock_limit (the core's next event) is the emulator's: the routine puts the
++/// guest's registers back and makes the call itself, and the stop that brings is turned into the
++/// guest's own call (see InprocRun). A guest that waits for a time by reading the clock in a loop
++/// then waits on the emulated clock, which goes on to the event at once, instead of reading the
++/// bound over and over until its stretch's host time ran out (Sonic Generations read it some 4.8
++/// million times a second so). Assembled from (NDK clang, armv7-a):
++///     mov r0, #0x11000;  add r1, r0, #48;  stm r1, {r2-r5, r12}       @ 0x00-0x08
++///     mrs r2, apsr;  str r2, [r1, #20]                                 @ 0x0C-0x10
++///     mrrc p15, 1, r2, r3, c14                                         @ 0x14 the counter
++///     ... the helper's native_clock_entry from "ldrd r4, r5, [r0]" to the CLOCK_READ_TICKS floor
++///     ldrd r2, r3, [r0, #32];  cmp r5, r3;  cmpeq r4, r2;  bhi at_limit @ 0x7C-0x88
++///     strd r4, r5, [r0, #16];  ldr/add/str answers                     @ 0x8C-0x98
++///     mov r0, r4;  mov r1, r5                                          @ 0x9C-0xA0 the answer
++///     mov r12, #0x11000;  ldr r3, [r12, #68];  msr APSR_nzcvqg, r3     @ 0xA4-0xAC
++///     add r12, r12, #48;  ldm r12, {r2-r5, r12};  bx lr                @ 0xB0-0xB8
++///   at_limit: the same five words of putting back, then svc #0x28      @ 0xBC-0xD0
++constexpr u32 kInprocClockWords[] = {
++    0xe3a00a11, 0xe2801030, 0xe881103c, 0xe10f2000, 0xe5812014, 0xec532f1e, 0xe1c040d0, 0xe0522004,
++    0xe0c33005, 0xe3530000, 0x13e02000, 0xe5904018, 0xe0832492, 0xe1a02822, 0xe1822803, 0xe1a03823,
++    0xe1c040d8, 0xe0944002, 0xe0a55003, 0xe2944028, 0xe2a55000, 0xe1c022d8, 0xe0944002, 0xe0a55003,
++    0xe1c021d0, 0xe2922c01, 0xe2a33000, 0xe1550003, 0x01540002, 0x31a04002, 0x31a05003, 0xe1c022d0,
++    0xe1550003, 0x01540002, 0x8a00000b, 0xe1c041f0, 0xe590201c, 0xe2822001, 0xe580201c, 0xe1a00004,
++    0xe1a01005, 0xe3a0ca11, 0xe59c3044, 0xe12cf003, 0xe28cc030, 0xe89c103c, 0xe12fff1e, 0xe3a0ca11,
++    0xe59c3044, 0xe12cf003, 0xe28cc030, 0xe89c103c, 0xef000028,
++};
++/// Where the routine stands when the guest is stopped in it (the offset of the next instruction):
++/// from kClockSaved on r2-r5 and r12 are in the save area, from kClockFlagsSaved on the flags too,
++/// from kClockAnswered to kClockAtLimit r0 and r1 hold the answer; kClockLeft is behind its own
++/// call (the stop of a read past the bound)
++constexpr u32 kClockSaved = 0x0C, kClockFlagsSaved = 0x14, kClockAnswered = 0xA4, kClockAtLimit = 0xBC;
++constexpr u32 kClockLeft = 0xD4;
++static_assert(sizeof(kInprocClockWords) == kClockLeft, "the routine ends with its call");
++bool inproc_clock_mapped = false;
++u32 inproc_trampolines_used = 0;
++volatile InprocClockVars* const inproc_clock =
++    reinterpret_cast<volatile InprocClockVars*>(static_cast<uintptr_t>(kInprocClockVars));
++
++u64 CounterNow() {
++    u64 v;
++    asm volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(v)::"memory");
++    return v;
++}
++
++u64 CounterNs(u64 ticks) {
++    const u32 hz = shared && shared->counter_hz ? shared->counter_hz : 24000000u;
++    return static_cast<u64>(static_cast<double>(ticks) * 1e9 / hz);
++}
++
++bool ConditionHolds(u32 cond, u32 cpsr) {
++    const bool n = (cpsr >> 31) & 1, z = (cpsr >> 30) & 1, c = (cpsr >> 29) & 1, v = (cpsr >> 28) & 1;
++    bool holds;
++    switch (cond >> 1) {
++    case 0: holds = z; break;
++    case 1: holds = c; break;
++    case 2: holds = n; break;
++    case 3: holds = v; break;
++    case 4: holds = c && !z; break;
++    case 5: holds = n == v; break;
++    case 6: holds = !z && n == v; break;
++    default: return true;
++    }
++    return (cond & 1) ? !holds : holds;
++}
++
++void InprocMapNothing(u32 first_page, u32 count) {
++    mmap(reinterpret_cast<void*>(static_cast<uintptr_t>(first_page) << 12), static_cast<size_t>(count) << 12,
++         PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
++}
++
++void InprocForgetSites() {
++    for (u32 i = 0; i < shared->site_count && i < NATIVE_MOST_SITES; i++) {
++        const u32 site = shared->sites[i].address;
++        if ((inproc_pages[site >> 12] & 1u) != 0) {
++            char* const at = reinterpret_cast<char*>(static_cast<uintptr_t>(site));
++            __builtin___clear_cache(at, at + 4);
++        }
++    }
++    shared->site_count = 0;
++    inproc_fpscr.clear();
++    inproc_trampolines_used = 0;
++}
++
++/// NATIVE_CMD_MAP, as the helper's apply_runs
++void InprocMap() {
++    const u32 lowest = NATIVE_REGIONS_END >> 12;
++    for (u32 i = 0; i < shared->run_count && i < NATIVE_MOST_RUNS; i++) {
++        NativeRun run = shared->runs[i];
++        if (run.first_page == 0 && run.count == (NATIVE_GUEST_END >> 12) && run.state == 0) {
++            InprocForgetSites();
++        }
++        if (run.first_page < lowest) {
++            const u32 skip = lowest - run.first_page;
++            if (run.count <= skip) {
++                continue;
++            }
++            run.count -= skip;
++            run.first_page = lowest;
++            if (run.state != 0) {
++                run.state += skip << 2;
++            }
++        }
++        const u64 end = (static_cast<u64>(run.first_page) + run.count) << 12;
++        if (run.count == 0 || end > NATIVE_GUEST_END) {
++            continue;
++        }
++        for (u32 k = 0; k < run.count; k++) {
++            inproc_pages[run.first_page + k] = run.state == 0 ? 0 : run.state + (k << 2);
++        }
++        if (run.state == 0) {
++            InprocMapNothing(run.first_page, run.count);
++            continue;
++        }
++        // (what the guest may read it may run)
++        const int prot = static_cast<int>(run.state & 3u) | ((run.state & 1u) ? PROT_EXEC : 0);
++        const off_t offset = static_cast<off_t>((run.state >> 2) - 1) << 12;
++        void* const got = mmap(reinterpret_cast<void*>(static_cast<uintptr_t>(run.first_page) << 12),
++                               static_cast<size_t>(run.count) << 12, prot, MAP_FIXED | MAP_SHARED,
++                               inproc_ram_fd, offset);
++        if (got == MAP_FAILED) {
++            InprocMapNothing(run.first_page, run.count);
++            for (u32 k = 0; k < run.count; k++) {
++                inproc_pages[run.first_page + k] = 0;
++            }
++        }
++    }
++}
++
++/// NATIVE_CMD_FLUSH_CODE
++void InprocFlush() {
++    u32 address = shared->runs[0].first_page;
++    u32 end = address + shared->runs[0].count;
++    if (end > NATIVE_GUEST_END || end < address) {
++        end = NATIVE_GUEST_END;
++    }
++    while (address < end) {
++        const u32 page_end = (address | 0xFFFu) + 1;
++        const u32 until = page_end < end ? page_end : end;
++        if ((inproc_pages[address >> 12] & 1u) != 0) {
++            __builtin___clear_cache(reinterpret_cast<char*>(static_cast<uintptr_t>(address)),
++                                    reinterpret_cast<char*>(static_cast<uintptr_t>(until)));
++        }
++        address = until;
++    }
++}
++
++/// NATIVE_CMD_SCAN_CODE: every write of the status register (vmsr fpscr, Rt; ARM state) in the
++/// program's code becomes kFpscrTrap, written through the memory file (the guest's view of its
++/// code is read-only)
++void InprocScan() {
++    u32 address = (shared->runs[0].first_page + 3u) & ~3u;
++    u32 end = shared->runs[0].first_page + shared->runs[0].count;
++    if (end > NATIVE_GUEST_END || end < address) {
++        end = NATIVE_GUEST_END;
++    }
++    end &= ~3u;
++    while (address < end) {
++        const u32 page_end = (address | 0xFFFu) + 1;
++        const u32 until = page_end < end ? page_end : end;
++        const u32 state = inproc_pages[address >> 12];
++        if (address >= NATIVE_REGIONS_END && (state & 1u) != 0) {
++            for (u32 at = address; at < until; at += 4) {
++                u32 word;
++                std::memcpy(&word, reinterpret_cast<const void*>(static_cast<uintptr_t>(at)), 4);
++                if ((word & 0x0FFF0FFFu) != 0x0EE10A10u || (word >> 28) == 0xFu ||
++                    ((word >> 12) & 15u) == 15u) {
++                    continue;
++                }
++                const u32 count = shared->site_count;
++                if (count >= NATIVE_MOST_SITES) {
++                    return;
++                }
++                const off_t offset = (static_cast<off_t>((state >> 2) - 1) << 12) | (at & 0xFFFu);
++                if (pwrite(inproc_ram_fd, &kFpscrTrap, 4, offset) != 4) {
++                    continue;
++                }
++                char* const p = reinterpret_cast<char*>(static_cast<uintptr_t>(at));
++                __builtin___clear_cache(p, p + 4);
++                shared->sites[count] = NativeSite{at, word, kFpscrTrap};
++                shared->site_count = count + 1;
++                inproc_fpscr[at] = word;
++                shared->vector_sites = shared->vector_sites + 1;
++            }
++        }
++        address = until;
++    }
++}
++
++/// A clock read at site (svc 0x28, ARM state, the guest stopped behind it) becomes a branch to a
++/// new trampoline (see "The clock read in the guest"); written through the memory file, as the
++/// status register writes. Left as it is when anything does not fit (the site list or the
++/// trampolines full, the site out of a branch's reach).
++void InprocPatchClock(u32 site) {
++    const u32 count = shared->site_count;
++    const u32 trampoline = kInprocTrampolines + inproc_trampolines_used * kInprocTrampolineBytes;
++    if (!inproc_clock_mapped || count >= NATIVE_MOST_SITES || site < NATIVE_REGIONS_END ||
++        site >= NATIVE_GUEST_END || (site & 3u) != 0 ||
++        trampoline + kInprocTrampolineBytes > kInprocTrampolinesEnd) {
++        return;
++    }
++    const u32 state = inproc_pages[site >> 12];
++    if ((state & 1u) == 0) {
++        return;
++    }
++    u32 word;
++    std::memcpy(&word, reinterpret_cast<const void*>(static_cast<uintptr_t>(site)), 4);
++    if ((word & 0x0FFFFFFFu) != 0x0F000028u || (word >> 28) == 0xFu) {
++        return;
++    }
++    const s64 distance = (static_cast<s64>(trampoline) - static_cast<s64>(site + 8)) / 4;
++    if (distance < -(s64{1} << 23)) {
++        return;
++    }
++    // (as the helper's: lr is kept in t[5], the routine returns to t[3], which puts it back and
++    // goes on behind the call, t[6])
++    u32* const t = reinterpret_cast<u32*>(static_cast<uintptr_t>(trampoline));
++    t[0] = 0xe58fe00c; // str lr, [pc, #12]    -> t[5]
++    t[1] = 0xe1a0e00f; // mov lr, pc           (lr = &t[3])
++    t[2] = 0xe59ff00c; // ldr pc, [pc, #12]    -> t[7]: the routine, back to t[3]
++    t[3] = 0xe59fe000; // ldr lr, [pc, #0]     -> t[5]
++    t[4] = 0xe59ff000; // ldr pc, [pc, #0]     -> t[6]
++    t[5] = 0;          // the guest's lr
++    t[6] = site + 4;
++    t[7] = kInprocClockCode;
++    __builtin___clear_cache(reinterpret_cast<char*>(t), reinterpret_cast<char*>(t + 8));
++    const u32 branch = (word & 0xF0000000u) | 0x0A000000u | (static_cast<u32>(distance) & 0x00FFFFFFu);
++    const off_t offset = (static_cast<off_t>((state >> 2) - 1) << 12) | (site & 0xFFFu);
++    if (pwrite(inproc_ram_fd, &branch, 4, offset) != 4) {
++        return;
++    }
++    char* const p = reinterpret_cast<char*>(static_cast<uintptr_t>(site));
++    __builtin___clear_cache(p, p + 4);
++    inproc_trampolines_used++;
++    shared->sites[count] = NativeSite{site, word, branch};
++    shared->site_count = count + 1;
++}
++
++/// A guest stopped in a clock read's trampoline or in the routine (by its budget, a kick, a
++/// signal) is put back as the helper puts it: in front of its call with its own registers, lr
++/// among them, or behind the call when the answer is in r0 and r1 already. A trampoline's lr
++/// word and the save area are the next read's, whichever thread makes it.
++void InprocClockRewind(NceRun& run) {
++    const u32 pc = run.r[15];
++    if (pc < kInprocClockCode || pc >= kInprocTrampolinesEnd) {
++        return;
++    }
++    if (pc >= kInprocTrampolines) {
++        const u32 at = (pc - kInprocTrampolines) % kInprocTrampolineBytes;
++        const u32* const t = reinterpret_cast<const u32*>(static_cast<uintptr_t>(pc - at));
++        if (at >= 4) {
++            run.r[14] = t[5];
++        }
++        // (from t[3] on the routine is done: the guest goes on behind the call)
++        run.r[15] = at >= 12 ? t[6] : t[6] - 4;
++        return;
++    }
++    const u32 lr = run.r[14];
++    const u32 offset = pc - kInprocClockCode;
++    if (offset >= sizeof(kInprocClockWords) || lr < kInprocTrampolines || lr >= kInprocTrampolinesEnd ||
++        (lr - kInprocTrampolines) % kInprocTrampolineBytes != 12) {
++        return;
++    }
++    const u32* const t = reinterpret_cast<const u32*>(static_cast<uintptr_t>(lr - 12));
++    if (offset >= kClockSaved) {
++        run.r[2] = inproc_clock->save[0];
++        run.r[3] = inproc_clock->save[1];
++        run.r[4] = inproc_clock->save[2];
++        run.r[5] = inproc_clock->save[3];
++        run.r[12] = inproc_clock->save[4];
++    }
++    if (offset >= kClockFlagsSaved) {
++        run.cpsr = (run.cpsr & ~0xF80F0000u) | (inproc_clock->save[5] & 0xF80F0000u);
++    }
++    run.r[14] = t[5];
++    run.r[15] = offset >= kClockAnswered && offset < kClockAtLimit ? t[6] : t[6] - 4;
++}
++
++/// The routine's own call (a read past the bound, see kInprocClockWords) is the guest's: behind its
++/// call, its lr back, the other registers as the routine put them back before the call.
++bool InprocClockLeave(NceRun& run) {
++    const u32 lr = run.r[14];
++    if (run.r[15] != kInprocClockCode + kClockLeft || lr < kInprocTrampolines || lr >= kInprocTrampolinesEnd ||
++        (lr - kInprocTrampolines) % kInprocTrampolineBytes != 12) {
++        return false;
++    }
++    const u32* const t = reinterpret_cast<const u32*>(static_cast<uintptr_t>(lr - 12));
++    run.r[14] = t[5];
++    run.r[15] = t[6];
++    return true;
++}
++
++u64 InprocWork() {
++    u64 n = 0;
++    return inproc_counter >= 0 && read(inproc_counter, &n, sizeof(n)) == sizeof(n) ? n : 0;
++}
++
++/// NATIVE_CMD_RUN on this thread
++void InprocRun(u64 budget_ns) {
++    NativeContext& c = shared->context;
++    shared->clock_given = shared->clock_base;
++    shared->clock_answers = 0;
++    shared->clock_slept = 0;
++    shared->sleeps_answered = 0;
++    shared->work_count = 0;
++    if (c.fpscr & NATIVE_VECTOR_BITS) {
++        shared->stop = NATIVE_STOP_VECTOR;
++        shared->stop_value = c.r[15];
++        shared->vector_handed = shared->vector_handed + 1;
++        return;
++    }
++    if (inproc_tid == 0) {
++        inproc_tid = static_cast<pid_t>(syscall(SYS_gettid));
++    }
++    if (inproc_counter == -2) {
++        perf_event_attr a{};
++        a.type = PERF_TYPE_HARDWARE;
++        a.size = sizeof(a);
++        a.config = PERF_COUNT_HW_INSTRUCTIONS;
++        a.exclude_kernel = 1;
++        a.exclude_hv = 1;
++        inproc_counter = static_cast<int>(syscall(SYS_perf_event_open, &a, 0, -1, -1, PERF_FLAG_FD_CLOEXEC));
++        LOG_INFO(Core_ARM11, "native: in-process instruction counter {}", inproc_counter >= 0 ? "on" : "not given");
++    }
++    NceRun run{};
++    for (int i = 0; i < 16; i++) {
++        run.r[i] = c.r[i];
++    }
++    run.cpsr = c.cpsr;
++    run.tpidrurw = c.thread_rw;
++    run.tpidruro = c.thread_ro;
++    const bool count = shared->count_work && inproc_counter >= 0;
++    // (interface 2: the kernel counts each run itself, no counter reads here)
++    const bool v2 = inproc_version >= 2;
++    run.counter_fd = v2 ? inproc_counter : -1;
++    u64 counted = 0;
++    const u64 work_from = count && !v2 ? InprocWork() : 0;
++    const bool clock_here = inproc_clock_mapped && shared->clock_in_helper != 0;
++    if (clock_here) {
++        inproc_clock->base = shared->clock_base;
++        inproc_clock->given = shared->clock_base;
++        inproc_clock->mul = shared->clock_mul;
++        inproc_clock->answers = 0;
++        inproc_clock->limit = shared->clock_limit;
++        inproc_clock->slept = 0;
++        inproc_clock->counter_start = CounterNow();
++    }
++    const u64 began = CounterNow();
++    u32 stop = NATIVE_STOP_PREEMPT, value = 0;
++    for (;;) {
++        if (budget_ns != 0) {
++            const u64 spent = CounterNs(CounterNow() - began);
++            if (spent >= budget_ns) {
++                break;
++            }
++            run.budget_ns = budget_ns - spent;
++        }
++        run.bkpt_passed = 0;
++        run.instructions = 0;
++        const long why = gamma_nce_enter(&run, c.d, c.fpscr & 0xF800009Fu, c.fpscr & 0x07C89F00u, &c.fpscr,
++                                         v2 ? kPrNceRun2 : static_cast<u64>(kPrNceRun));
++        if (v2) {
++            counted += run.instructions;
++            if (run.bkpt_passed != 0) {
++                shared->trap_skips = shared->trap_skips + run.bkpt_passed;
++            }
++        }
++        const u32 pc = run.r[15];
++        if (why == kNceOther && (run.cpsr & 0x20) == 0 &&
++            (run.exit_value == SIGILL || run.exit_value == SIGTRAP)) {
++            u32 word;
++            std::memcpy(&word, reinterpret_cast<const void*>(static_cast<uintptr_t>(pc)), 4);
++            if (run.exit_value == SIGILL && word == kFpscrTrap) {
++                const auto site = inproc_fpscr.find(pc);
++                if (site != inproc_fpscr.end()) {
++                    const u32 original = site->second;
++                    if ((original >> 28) != 0xEu && !ConditionHolds(original >> 28, run.cpsr)) {
++                        run.r[15] = pc + 4;
++                        continue;
++                    }
++                    const u32 written = run.r[(original >> 12) & 15u];
++                    if (written & NATIVE_VECTOR_BITS) {
++                        // (the recompiler makes the write and runs the code behind it)
++                        stop = NATIVE_STOP_VECTOR;
++                        value = pc;
++                        shared->vector_handed = shared->vector_handed + 1;
++                        break;
++                    }
++                    c.fpscr = written;
++                    run.r[15] = pc + 4;
++                    shared->vector_entries = shared->vector_entries + 1;
++                    continue;
++                }
++            }
++            if (run.exit_value == SIGTRAP && (word & 0x0FF000F0u) == 0x01200070u && (word >> 28) != 0xEu &&
++                !ConditionHolds(word >> 28, run.cpsr)) {
++                // (a breakpoint with a condition that does not hold: the console's CPU passes it)
++                run.r[15] = pc + 4;
++                shared->trap_skips = shared->trap_skips + 1;
++                continue;
++            }
++        }
++        switch (why) {
++        case kNceSvc:
++            stop = NATIVE_STOP_SVC;
++            value = run.exit_value & 0x00FFFFFFu;
++            if (pc == kInprocClockCode + kClockLeft) {
++                // (a read past the bound: answered by the emulator, the guest behind its call)
++                InprocClockLeave(run);
++                g_clock_left++;
++            } else if (clock_here && value == 0x28u && (run.cpsr & 0x20) == 0) {
++                // (this one is the emulator's; the next goes through the trampoline)
++                InprocPatchClock(pc - 4);
++            }
++            break;
++        case kNceFault:
++            stop = NATIVE_STOP_FAULT;
++            value = static_cast<u32>(run.far);
++            break;
++        case kNceOther:
++            stop = NATIVE_STOP_OTHER;
++            value = run.exit_value;
++            break;
++        case kNceSignal:
++        case kNceBudget:
++        case kNceKick:
++            stop = NATIVE_STOP_PREEMPT;
++            break;
++        default:
++            stop = NATIVE_STOP_BROKEN;
++            value = static_cast<u32>(-why);
++            break;
++        }
++        if (why != kNceSvc) {
++            shared->signal_stops = shared->signal_stops + 1;
++            InprocClockRewind(run);
++        }
++        break;
++    }
++    if (clock_here) {
++        shared->clock_given = inproc_clock->given;
++        shared->clock_answers = inproc_clock->answers;
++        g_clock_answers += inproc_clock->answers;
++    }
++    for (int i = 0; i < 16; i++) {
++        c.r[i] = run.r[i];
++    }
++    c.cpsr = run.cpsr;
++    c.thread_rw = run.tpidrurw;
++    if (count && v2) {
++        shared->work_count = static_cast<u32>(std::min<u64>(counted, 0xFFFFFFFFu));
++    } else if (count) {
++        const u64 work_to = InprocWork();
++        shared->work_count = work_to > work_from ? static_cast<u32>(std::min<u64>(work_to - work_from, 0xFFFFFFFFu)) : 0;
++    }
++    shared->stop = stop;
++    shared->stop_value = value;
++}
++
++/// A command of the helper's, done on this thread
++bool InprocCommand(u64 budget_ns, u64& took_ns) {
++    const u64 from = CounterNow();
++    switch (shared->command) {
++    case NATIVE_CMD_RUN:
++        InprocRun(budget_ns);
++        break;
++    case NATIVE_CMD_MAP:
++        InprocMap();
++        break;
++    case NATIVE_CMD_FORGET_SITES:
++        InprocForgetSites();
++        break;
++    case NATIVE_CMD_FLUSH_CODE:
++        InprocFlush();
++        break;
++    case NATIVE_CMD_SCAN_CODE:
++        InprocScan();
++        break;
++    default:
++        break;
++    }
++    shared->asked = shared->asked + 1;
++    shared->done = shared->asked;
++    took_ns = CounterNs(CounterNow() - from);
++    return true;
++}
++
++/// Asks the guest that runs now (or the next stretch) to stop: from any thread
++void AskStop(NativeShared* block) {
++    if (inproc) {
++        prctl(kPrNceKick, inproc_tid != 0 ? inproc_tid : static_cast<pid_t>(block->helper_tid), 0, 0, 0);
++    } else {
++        syscall(SYS_tgkill, block->helper_pid, block->helper_tid, SIGUSR1);
++    }
++}
++
++u64 NowNs() {
++    timespec t;
++    clock_gettime(CLOCK_MONOTONIC, &t);
++    return static_cast<u64>(t.tv_sec) * 1000000000ull + static_cast<u64>(t.tv_nsec);
++}
++
++long Futex(volatile u32* word, int op, u32 value, const timespec* timeout = nullptr) {
++    return syscall(SYS_futex, word, op, value, timeout, nullptr, 0);
++}
++
++std::string Property(const char* name) {
++    char value[PROP_VALUE_MAX] = {};
++    __system_property_get(name, value);
++    return value;
++}
++
++/// Hands the command in `shared->command` to the helper and waits until it is done, sending
++/// the stop signal once `budget_ns` is over (0: no limit).
++// Host time a look at the answer word takes, measured on the hand-overs long enough to read
++// the clock: a hand-over too short for that is timed by its looks.
++double g_ns_per_look = 8.0;
++// The host time of the last Command, measured or estimated by its looks
++u64 g_command_ns = 0;
++
++bool Command(u64 budget_ns) {
++    if (inproc) {
++        return InprocCommand(budget_ns, g_command_ns);
++    }
++    const u32 mine = shared->asked + 1;
++    // The clock is read only once the wait has lasted a while: on these consoles a clock
++    // read is a system call (the kernel's timer erratum work-around keeps it out of the
++    // vdso), and two or three of them for every stretch of guest code, most of which last a
++    // few microseconds (a system call of the guest's and back), took a fifth of the
++    // emulation thread (Xenoblade Chronicles 3D, 160 thousand stretches every 2 s).
++    // The budget then counts from the first read, a few microseconds late.
++    u64 begun = 0;
++    // The command word is stored and the answer word loaded in order with everything else
++    // (the registers and the stop reason ahead of them): plain stores of one core may become
++    // visible to another in a different order on these CPUs, and the emulator once took the
++    // guest's registers back before the helper's stores of them had arrived (the guest then
++    // went on from the address and return address of its previous call).
++    // (sys.gammaos.azahar_nano.nce_look_estimate=1: the time of a wait is told by its looks
++    // (g_ns_per_look) and the clock is
++    // read only once that says the looking time or the budget is up. Read every 256 looks, it
++    // was 20 to 30 system calls in a wait of 60 us, a system call each on these consoles, and
++    // the answer was seen only after the call in progress: Luigi's Mansion: Dark Moon's first
++    // save made 28 thousand clock calls a second on the emulation thread, 40 percent of them
++    // here. One hand-over in 64 is timed by the clock from end to end to keep the rate true.
++    // Off by default: two thirds fewer clock calls in Luigi's Mansion: Dark Moon's first save, but
++    // no change in its speed or frames shown, and the short stretches are charged by the new look
++    // rate.)
++    static const bool estimate = Property("sys.gammaos.azahar_nano.nce_look_estimate") == "1";
++    static u32 commands = 0;
++    const bool calibrate = estimate && (++commands & 63) == 0;
++    const u64 calibrate_from = calibrate ? NowNs() : 0;
++    // (sys.gammaos.azahar_nano.nce_spin_us=<n>: microseconds this thread looks before it
++    // sleeps, 60 when unset. Every microsecond looked at is a second CPU busy beside the one
++    // running the guest: the emulation thread spent about a third of its CPU time looking.)
++    static const u64 look_ns = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("sys.gammaos.azahar_nano.nce_spin_us", v);
++        const long us = v[0] ? std::atol(v) : 60;
++        return static_cast<u64>(std::clamp<long>(us, 0, 1000)) * 1000;
++    }();
++    __atomic_store_n(&shared->asked, mine, __ATOMIC_SEQ_CST);
++    if (shared->helper_sleeps) {
++        Futex(&shared->asked, FUTEX_WAKE, 1);
++    }
++    u64 stop_sent = 0;
++    u32 looks = 0;
++    u64 waited_since = 0;
++    bool slept = false;
++    while (__atomic_load_n(&shared->done, __ATOMIC_SEQ_CST) != mine) {
++        if ((++looks & 255) != 0) {
++            continue;
++        }
++        if (estimate && begun == 0) {
++            const double told = looks * g_ns_per_look;
++            if (told < static_cast<double>(look_ns) &&
++                (budget_ns == 0 || told < static_cast<double>(budget_ns))) {
++                continue;
++            }
++        }
++        const u64 now = NowNs();
++        if (begun == 0) {
++            // (with the estimate the wait began as long ago as its looks tell)
++            begun = estimate ? now - std::min<u64>(now, static_cast<u64>(looks * g_ns_per_look))
++                             : now;
++        }
++        // The stop request, again every 100 us until the helper is back: one that meets
++        // the helper's own code on its way into the guest is dropped there.
++        if (budget_ns && now - begun >= budget_ns && now - stop_sent >= 100000) {
++            stop_sent = now;
++            syscall(SYS_tgkill, shared->helper_pid, shared->helper_tid, SIGUSR1);
++        }
++        if (waited_since == 0) {
++            waited_since = estimate ? begun : now;
++        } else if (now - waited_since > look_ns) {
++            // More than 60 us of looking (a system call comes back in a few): the guest is
++            // computing. This thread sleeps instead of keeping a second core busy; the helper
++            // wakes it. With a look at whether the helper lives.
++            slept = true;
++            shared->emulator_sleeps = 1;
++            __sync_synchronize();
++            Futex(&shared->asked, FUTEX_WAKE, 1); // (costs nothing here, and no wake is ever lost)
++            if (__atomic_load_n(&shared->done, __ATOMIC_SEQ_CST) != mine) {
++                // Asleep until the helper is done, or until the stop request is due (again).
++                long nap_ns = 5000000;
++                if (budget_ns) {
++                    const u64 due = stop_sent ? stop_sent + 100000 : begun + budget_ns;
++                    nap_ns = due > now ? static_cast<long>(std::min<u64>(due - now, 5000000)) : 20000;
++                }
++                const timespec timeout{0, nap_ns};
++                Futex(&shared->done, FUTEX_WAIT, shared->done, &timeout);
++            }
++            shared->emulator_sleeps = 0;
++            // (sys.gammaos.azahar_nano.nce_alive_ms=<n>: whether the helper still lives is looked
++            // at once every n ms of these sleeps instead of after every one: a wait4 system call
++            // each, 5 percent of the emulation thread's system call time at Luigi's Mansion:
++            // Dark Moon's title; default 100, see below)
++            static const u64 alive_every_ns = [] {
++                char v[PROP_VALUE_MAX] = {};
++                __system_property_get("sys.gammaos.azahar_nano.nce_alive_ms", v);
++                // (default 100 ms: 1.3 percent less CPU in the Pokemon demo's dialogue on the RG
++                // DS, with the lean clock 1.5 percent less in Luigi's Mansion: Dark Moon's opening
++                // on the RP Duo Lite; =0: every sleep, as before)
++                return static_cast<u64>(v[0] ? std::max<long>(std::atol(v), 0) : 100) * 1000000;
++            }();
++            static u64 alive_looked_at = 0;
++            int status = 0;
++            const bool look_alive = alive_every_ns == 0 || now - alive_looked_at >= alive_every_ns;
++            if (look_alive) {
++                alive_looked_at = now;
++            }
++            if (look_alive && waitpid(helper, &status, WNOHANG) == helper) {
++                LOG_ERROR(Core_ARM11, "native: the helper ended (status {:#x})", status);
++                state = State::Off;
++                return false;
++            }
++        }
++    }
++    if (begun == 0) {
++        g_command_ns = static_cast<u64>(looks * g_ns_per_look);
++        if (calibrate && looks > 1024) {
++            const double per_look = static_cast<double>(NowNs() - calibrate_from) / looks;
++            g_ns_per_look = g_ns_per_look * 0.9 + per_look * 0.1;
++        }
++    } else if (estimate) {
++        const u64 now = NowNs();
++        g_command_ns = now - begun;
++        if (calibrate && !slept && looks > 1024) {
++            const double per_look = static_cast<double>(now - calibrate_from) / looks;
++            g_ns_per_look = g_ns_per_look * 0.9 + per_look * 0.1;
++        }
++    } else {
++        const u64 now = NowNs();
++        const u64 counted = static_cast<u64>(256 * g_ns_per_look);
++        g_command_ns = now - begun + counted;
++        if (!slept && looks > 1024) {
++            const double per_look = static_cast<double>(now - begun) / (looks - 256);
++            g_ns_per_look = g_ns_per_look * 0.9 + per_look * 0.1;
++        }
++    }
++    return true;
++}
++
++/// The helper of a memory file that is gone (the system was set up anew) is of no use.
++void DropHelper() {
++    if (helper > 0) {
++        kill(helper, SIGKILL);
++        waitpid(helper, nullptr, 0);
++        helper = -1;
++    }
++    if (inproc) {
++        InprocMapNothing(NATIVE_REGIONS_END >> 12, (NATIVE_GUEST_END - NATIVE_REGIONS_END) >> 12);
++        std::fill(inproc_pages.begin(), inproc_pages.end(), 0u);
++        inproc_fpscr.clear();
++        inproc = false;
++    }
++    if (shared) {
++        munmap(shared, NATIVE_SHARED_BYTES);
++        shared = nullptr;
++    }
++    bound.reset();
++    bound_once = false;
++    g_code_unseen = true;
++    state = State::Untried;
++}
++
++namespace {
++std::vector<u32> g_mutex_handles;
++u32 g_mutex_process = 0;
++bool g_mutexes_stale = true;
++} // Anonymous namespace
++
++/// (what decided the last time Wanted() said no, for the log)
++const char* g_unwanted_by = "";
++
++/// On unless switched off: sys.gammaos.azahar_nano.nce decides when set (1 on, 0 off; on
++/// Linux the environment variable sys_gammaos_azahar_nano_nce), then
++/// persist.gammaos.azahar_nano.nce (0 off). (dArkOS: no title is off by itself. The Luigi's
++/// Mansion remake's black screen, first seen with native execution, is the async GPU's in
++/// mode 3, not native execution's: gammaosnext, 2026-12-18; azahar-patch-053.)
++bool Wanted() {
++    const std::string asked = Property("sys.gammaos.azahar_nano.nce");
++    if (!asked.empty()) {
++        g_unwanted_by = " (sys_gammaos_azahar_nano_nce=0)";
++        return asked != "0";
++    }
++    g_unwanted_by = " (persist_gammaos_azahar_nano_nce=0)";
++    return Property("persist.gammaos.azahar_nano.nce") != "0";
++}
++
++/// The in-process mode (see "In the emulator's own process"): whether it could be set up
++bool StartInproc() {
++    const long version = prctl(kPrNceVersion, 0, 0, 0, 0);
++    if (version != 1 && version != 2) {
++        LOG_WARNING(Core_ARM11, "native: no in-process mode in this kernel ({}), the helper runs the guest",
++                    version < 0 ? std::strerror(errno) : std::to_string(version));
++        return false;
++    }
++    const int ram_fd = Memory::GuestRamFd();
++    if (ram_fd < 0) {
++        return false;
++    }
++    if (!inproc_reserved) {
++        // The guest's addresses are this process's own: nothing of the emulator's may be in the
++        // low 4 GiB, and nothing may come there later.
++        if (FILE* maps = std::fopen("/proc/self/maps", "r")) {
++            char line[512];
++            while (std::fgets(line, sizeof(line), maps)) {
++                if (std::strtoull(line, nullptr, 16) < kLowEnd) {
++                    LOG_WARNING(Core_ARM11, "native: the low 4 GiB are in use ({}), the helper runs the guest", line);
++                    std::fclose(maps);
++                    return false;
++                }
++            }
++            std::fclose(maps);
++        }
++        void* const low = mmap(reinterpret_cast<void*>(kLowStart), kLowEnd - kLowStart, PROT_NONE,
++                               MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
++        if (low != reinterpret_cast<void*>(kLowStart)) {
++            if (low != MAP_FAILED) {
++                munmap(low, kLowEnd - kLowStart);
++            }
++            LOG_WARNING(Core_ARM11, "native: the low 4 GiB could not be kept ({}), the helper runs the guest",
++                        std::strerror(errno));
++            return false;
++        }
++        inproc_reserved = true;
++        // (the clock read's routine, its variables and the trampolines: written here, run by the
++        // guest; the guest writes its lr into its trampoline)
++        void* const clock = mmap(reinterpret_cast<void*>(static_cast<uintptr_t>(kInprocClockCode)),
++                                 kInprocTrampolinesEnd - kInprocClockCode, PROT_READ | PROT_WRITE | PROT_EXEC,
++                                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
++        if (clock == reinterpret_cast<void*>(static_cast<uintptr_t>(kInprocClockCode))) {
++            std::memcpy(clock, kInprocClockWords, sizeof(kInprocClockWords));
++            __builtin___clear_cache(static_cast<char*>(clock), static_cast<char*>(clock) + sizeof(kInprocClockWords));
++            inproc_clock_mapped = true;
++        } else {
++            // (the place stays kept, the clock reads stop as other calls)
++            mmap(reinterpret_cast<void*>(static_cast<uintptr_t>(kInprocClockCode)),
++                 kInprocTrampolinesEnd - kInprocClockCode, PROT_NONE,
++                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
++            LOG_WARNING(Core_ARM11, "native: no place for the clock read in the guest ({})", std::strerror(errno));
++        }
++    }
++    inproc_trampolines_used = 0;
++    void* const block = mmap(nullptr, NATIVE_SHARED_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++    if (block == MAP_FAILED) {
++        return false;
++    }
++    shared = static_cast<NativeShared*>(block);
++    std::memset(shared, 0, NATIVE_SHARED_BYTES);
++    shared->magic = NATIVE_SHARED_MAGIC;
++    u64 hz;
++    asm volatile("mrs %0, cntfrq_el0" : "=r"(hz));
++    shared->counter_hz = static_cast<u32>(hz);
++    shared->helper_pid = static_cast<u32>(getpid());
++    shared->helper_tid = static_cast<u32>(syscall(SYS_gettid));
++    inproc_ram_fd = ram_fd;
++    inproc_pages.assign(NATIVE_GUEST_END >> 12, 0u);
++    inproc_fpscr.clear();
++    inproc = true;
++    // (sys.gammaos.azahar_nano.nce_kernel=1: interface 1 even where the kernel has 2, for A/B)
++    inproc_version = Property("sys.gammaos.azahar_nano.nce_kernel") == "1" ? 1 : version;
++    LOG_INFO(Core_ARM11,
++             "native: in-process, the guest runs on the emulation thread (kernel interface {}, used {}; clock "
++             "reads {})",
++             version, inproc_version, inproc_clock_mapped ? "in the guest" : "stop");
++    return true;
++}
++
++void Start() {
++    state = State::Off;
++    // (a new start, a loaded state among them: the mutexes and their handles are learned anew)
++    g_mutex_handles.clear();
++    g_mutexes_stale = true;
++    memory_generation = Memory::GuestRamGeneration();
++    // On unless switched off: sys.gammaos.azahar_nano.nce decides when set (1 on, 0 off, for
++    // tests), otherwise the console's own setting persist.gammaos.azahar_nano.nce (0 off).
++    // (Off by default before, the Duo Lites ran the recompiler, whose first run of each piece
++    // of game code is compiled on the spot: Luigi's Mansion: Dark Moon's opening cutscene froze
++    // at the same frames every time.)
++    if (!Wanted()) {
++        LOG_INFO(Core_ARM11, "native: off{}, the recompiler runs the guest", g_unwanted_by);
++        return;
++    }
++    if (Property("sys.gammaos.azahar_nano.nce_inproc") != "0" && StartInproc()) {
++        state = State::Up;
++        return;
++    }
++    // The helper: the one this library carries, run from a memory file, unless
++    // sys.gammaos.azahar_nano.nce_helper names another (for tests).
++    std::string path = Property("sys.gammaos.azahar_nano.nce_helper");
++    int helper_fd = -1;
++#ifdef NATIVE_HELPER_EMBEDDED
++    if (path.empty()) {
++        helper_fd = static_cast<int>(syscall(SYS_memfd_create, "azahar-nano-nce32", 0));
++        std::size_t written = 0;
++        while (helper_fd >= 0 && written < helper_image_size) {
++            const ssize_t n = write(helper_fd, helper_image + written, helper_image_size - written);
++            if (n <= 0) {
++                close(helper_fd);
++                helper_fd = -1;
++                break;
++            }
++            written += static_cast<std::size_t>(n);
++        }
++        if (helper_fd >= 0) {
++            path = "/proc/self/fd/" + std::to_string(helper_fd);
++        }
++    }
++#endif
++    const int ram_fd = Memory::GuestRamFd();
++    if (ram_fd < 0 || path.empty() || access(path.c_str(), X_OK) != 0) {
++        LOG_WARNING(Core_ARM11, "native: not available (memory file {}, helper '{}', {})", ram_fd, path,
++                    std::strerror(errno));
++        if (helper_fd >= 0) {
++            close(helper_fd);
++        }
++        return;
++    }
++    const int shared_fd = static_cast<int>(syscall(SYS_memfd_create, "azahar-native", 0));
++    if (shared_fd < 0 || ftruncate(shared_fd, NATIVE_SHARED_BYTES) != 0) {
++        return;
++    }
++    void* const block = mmap(nullptr, NATIVE_SHARED_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, shared_fd, 0);
++    if (block == MAP_FAILED) {
++        close(shared_fd);
++        return;
++    }
++    shared = static_cast<NativeShared*>(block);
++    std::memset(shared, 0, NATIVE_SHARED_BYTES);
++    shared->magic = NATIVE_SHARED_MAGIC;
++    char a[16], b[16];
++    std::snprintf(a, sizeof(a), "%d", shared_fd);
++    std::snprintf(b, sizeof(b), "%d", ram_fd);
++    helper = fork();
++    if (helper == 0) {
++        execl(path.c_str(), path.c_str(), a, b, static_cast<char*>(nullptr));
++        _exit(127);
++    }
++    close(shared_fd);
++    if (helper_fd >= 0) {
++        close(helper_fd);
++    }
++    if (helper < 0) {
++        return;
++    }
++    // Up once it has named its thread
++    for (int i = 0; i < 2000 && shared->helper_tid == 0; i++) {
++        int status = 0;
++        if (waitpid(helper, &status, WNOHANG) == helper) {
++            LOG_ERROR(Core_ARM11, "native: the helper did not start (status {:#x})", status);
++            return;
++        }
++        usleep(1000);
++    }
++    if (shared->helper_tid == 0) {
++        kill(helper, SIGKILL);
++        LOG_ERROR(Core_ARM11, "native: the helper did not come up");
++        return;
++    }
++    LOG_INFO(Core_ARM11, "native: helper {} up (process {}, thread {})", path, shared->helper_pid,
++             shared->helper_tid);
++    state = State::Up;
++}
++
++bool SendRuns(const std::vector<std::array<u32, 3>>& runs) {
++    for (std::size_t at = 0; at < runs.size();) {
++        const std::size_t n = std::min<std::size_t>(NATIVE_MOST_RUNS, runs.size() - at);
++        for (std::size_t i = 0; i < n; i++) {
++            shared->runs[i] = NativeRun{runs[at + i][0], runs[at + i][1], runs[at + i][2]};
++            counts.pages_sent += runs[at + i][1];
++        }
++        shared->run_count = static_cast<u32>(n);
++        shared->command = NATIVE_CMD_MAP;
++        counts.map_commands++;
++        if (!Command(0)) {
++            return false;
++        }
++        at += n;
++    }
++    return true;
++}
++
++} // namespace
++
++// (dArkOS: no helper, so asked means wanted and the kernel can run it in-process: on a
++// kernel without the prctl the recompiler runs everything and keeps its warm-up)
++bool Asked() {
++    if (!Wanted() || Property("sys.gammaos.azahar_nano.nce_inproc") == "0") {
++        return false;
++    }
++    const long version = prctl(kPrNceVersion, 0, 0, 0, 0);
++    return version == 1 || version == 2;
++}
++
++bool Ready() {
++    if (state != State::Untried && memory_generation != Memory::GuestRamGeneration()) {
++        DropHelper();
++    }
++    if (state == State::Untried) {
++        Start();
++    }
++    return state == State::Up;
++}
++
++bool Bind(Memory::MemorySystem& memory, const std::shared_ptr<Memory::PageTable>& page_table) {
++    if (!Ready()) {
++        return false;
++    }
++    std::vector<std::array<u32, 3>> runs;
++    const std::shared_ptr<Memory::PageTable> current = bound.lock();
++    if (current == page_table) {
++        others_asked = 0;
++        Memory::NativeViewTake(*page_table, runs);
++    } else if (current && ++others_asked < 64) {
++        // (another process's slice, as far as can be told: recompiled)
++        return false;
++    } else {
++        // The page table the view was made for is gone or no longer runs (a save state
++        // load sets the system up anew): the view becomes this one's.
++        if (current) {
++            Memory::NativeViewEnd(*current);
++        }
++        others_asked = 0;
++        if (bound_once) {
++            // The page table the view was made for is gone: nothing of it stays mapped.
++            runs.push_back({0, NATIVE_GUEST_END >> 12, 0});
++        }
++        if (!Memory::NativeViewBegin(memory, *page_table, runs)) {
++            return false;
++        }
++        bound = page_table;
++        // (the helper forgot its patched sites with the old view)
++        g_code_unseen = true;
++        LOG_INFO(Core_ARM11, "native: view of {} page table, {} runs of pages",
++                 bound_once ? "the next" : "the first", runs.size());
++        bound_once = true;
++    }
++    if (runs.empty()) {
++        return true;
++    }
++    // (measuring: what a large update of the view is made of)
++    const u64 begun = NowNs();
++    const bool sent = SendRuns(runs);
++    const u64 took = NowNs() - begun;
++    if (took > 5'000'000) {
++        u64 pages = 0, granted = 0;
++        for (const auto& run : runs) {
++            pages += run[1];
++            granted += run[2] != 0 ? run[1] : 0;
++        }
++        LOG_INFO(Core_ARM11,
++                 "native: a view update of {} ms: {} runs, {} pages ({} of them given access, the "
++                 "rest taken away); first run at page {:05X}, {} pages, state {:X}",
++                 took / 1000000, runs.size(), pages, granted, runs[0][0], runs[0][1], runs[0][2]);
++    }
++    return sent;
++}
++
++NativeContext& Context() {
++    return shared->context;
++}
++
++void BeginStretch() {
++    emulation_thread = std::this_thread::get_id();
++    __atomic_add_fetch(&shared->stretches, 1, __ATOMIC_SEQ_CST);
++    __atomic_store_n(&shared->stretch_open, 1, __ATOMIC_SEQ_CST);
++}
++
++void EndStretch() {
++    if (shared) {
++        __atomic_store_n(&shared->stretch_open, 0, __ATOMIC_SEQ_CST);
++    }
++}
++
++// Whether the statistics are on (svc_stats), for threads other than the emulation thread.
++static bool NeedHostTimeAny() {
++    static std::atomic<u32> polls{0};
++    static std::atomic<bool> wanted{false};
++    if ((polls.fetch_add(1, std::memory_order_relaxed) & 0x3FF) == 0) {
++        wanted.store(Property("sys.gammaos.azahar_nano.svc_stats") == "1",
++                     std::memory_order_relaxed);
++    }
++    return wanted.load(std::memory_order_relaxed);
++}
++
++// (svc_stats: view changes another thread made, how many waited for a stretch to end, how
++// long, how many stop requests they sent; logged every 2 s by the thread that makes them)
++static std::atomic<u64> g_view_changes{0}, g_view_waits{0}, g_view_wait_ns{0}, g_view_signals{0};
++static std::atomic<u64> g_view_report_at{0};
++
++void ViewChanged() {
++    NativeShared* const block = shared;
++    if (state != State::Up || !block || std::this_thread::get_id() == emulation_thread) {
++        return;
++    }
++    g_view_changes.fetch_add(1, std::memory_order_relaxed);
++    // The stretch that is open may have taken the list of changes before this one was
++    // noted: it is stopped, and this thread goes on when it has ended or another has begun
++    // (every stretch takes the list after it is counted).
++    const u32 open_at = __atomic_load_n(&block->stretches, __ATOMIC_SEQ_CST);
++    // One request to stop, then a quiet wait, asked again only every millisecond: asking
++    // every few microseconds kept the helper inside its signal handler, so that neither the
++    // guest's stretch nor a view update it was carrying out got anywhere (updates of a single
++    // page were measured at 50 to 520 ms, stretches at a second).
++    u64 asked_at = 0;
++    u64 wait_begun = 0;
++    u32 turns = 0;
++    while (__atomic_load_n(&block->stretch_open, __ATOMIC_SEQ_CST) != 0 &&
++           __atomic_load_n(&block->stretches, __ATOMIC_SEQ_CST) == open_at && state == State::Up) {
++        const u64 now = NowNs();
++        if (wait_begun == 0) {
++            wait_begun = now;
++        }
++        if (asked_at == 0 || now - asked_at > 1'000'000) {
++            asked_at = now;
++            AskStop(block);
++            g_view_signals.fetch_add(1, std::memory_order_relaxed);
++        }
++        if (++turns > 200) {
++            timespec nap{0, 20'000};
++            nanosleep(&nap, nullptr);
++        }
++    }
++    if (wait_begun != 0) {
++        g_view_waits.fetch_add(1, std::memory_order_relaxed);
++        g_view_wait_ns.fetch_add(NowNs() - wait_begun, std::memory_order_relaxed);
++    }
++    if ((g_view_changes.load(std::memory_order_relaxed) & 63) == 0 && NeedHostTimeAny()) {
++        const u64 now = NowNs();
++        u64 last = g_view_report_at.load(std::memory_order_relaxed);
++        if (last == 0) {
++            g_view_report_at.compare_exchange_strong(last, now);
++        } else if (now - last > 2'000'000'000ull &&
++                   g_view_report_at.compare_exchange_strong(last, now)) {
++            LOG_INFO(Core_ARM11,
++                     "native view changes from other threads ({:.1f} s): {}, {} waited for a "
++                     "stretch to end ({:.1f} ms in all), {} stop requests sent; page map and "
++                     "protection calls (all threads) {}",
++                     (now - last) / 1e9, g_view_changes.exchange(0), g_view_waits.exchange(0),
++                     g_view_wait_ns.exchange(0) / 1e6, g_view_signals.exchange(0),
++                     Memory::g_fastmem_page_calls.exchange(0));
++        }
++    }
++}
++
++namespace {
++/// Whether the statistics want the host time of every stretch (svc_stats), looked at now
++/// and then.
++bool NeedHostTime() {
++    static u32 polls = 0;
++    static bool wanted = false;
++    if ((polls++ & 0x3FFF) == 0) {
++        wanted = Property("sys.gammaos.azahar_nano.svc_stats") == "1";
++    }
++    return wanted;
++}
++} // namespace
++
++void SetClock(u64 base_ticks, double ns_per_tick, u64 limit_ticks) {
++    if (state != State::Up) {
++        return;
++    }
++    // (sys.gammaos.azahar_nano.nce_clock=0: clock reads leave the guest as every system call)
++    static const bool clock_here = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("sys.gammaos.azahar_nano.nce_clock", v);
++        return v[0] != '0';
++    }();
++    shared->clock_in_helper = clock_here && shared->counter_hz != 0 ? 1 : 0;
++    // (sys.gammaos.azahar_nano.nce_bkpt=0: a conditional breakpoint traps every time it is met)
++    static const bool patch_bkpt = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("sys.gammaos.azahar_nano.nce_bkpt", v);
++        return v[0] != '0';
++    }();
++    shared->patch_breakpoints = patch_bkpt ? 1 : 0;
++    shared->clock_base = base_ticks;
++    shared->clock_given = base_ticks;
++    shared->clock_limit = limit_ticks;
++    const double ns_per_count = shared->counter_hz != 0 ? 1e9 / shared->counter_hz : 0.0;
++    const double ticks_per_count = ns_per_tick > 0.0 ? ns_per_count / ns_per_tick : 0.0;
++    shared->clock_mul = static_cast<u32>(std::clamp(ticks_per_count * 65536.0, 0.0, 4294967295.0));
++}
++
++u32 StopsLetGo() {
++    return state == State::Up ? shared->stops_let_go : 0;
++}
++
++u64 ClockGiven() {
++    return state == State::Up ? shared->clock_given : 0;
++}
++
++void SetSleepAlone(bool alone) {
++    if (state != State::Up) {
++        return;
++    }
++    static const bool on = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("sys.gammaos.azahar_nano.nce_sleep", v);
++        // (on by default: Xenoblade Chronicles 3D sleeps some 3000 times a second, about 80
++        // percent of them alone on their core and inside the bound; answered here, the emulator
++        // and the helper used about 4 percent less CPU time, six pairs of runs on the RP Duo Lite)
++        return v[0] != '0';
++    }();
++    shared->sleep_patch = on ? 1 : 0;
++    shared->sleep_alone = on && alone ? 1 : 0;
++}
++
++u64 ClockSlept() {
++    return state == State::Up ? shared->clock_slept : 0;
++}
++
++namespace {
++std::atomic<bool> g_nudged{false};
++} // Anonymous namespace
++
++void Nudge() {
++    // (sys.gammaos.azahar_nano.nce_nudge=0: a GPU interrupt waits for the end of the slice, as
++    // before. The recompiler's short runs picked such interrupts up within a tenth of a
++    // millisecond of emulated time; behind native stretches 10 percent of Luigi's Mansion: Dark
++    // Moon's list interrupts came half a millisecond late or more, and frames whose threads
++    // hand over through them took a second refresh)
++    static const bool nudge_on = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("sys.gammaos.azahar_nano.nce_nudge", v);
++        return v[0] != '0';
++    }();
++    NativeShared* const block = shared;
++    if (!nudge_on || state != State::Up || block == nullptr) {
++        return;
++    }
++    g_nudged.store(true, std::memory_order_release);
++    if (__atomic_load_n(&block->stretch_open, __ATOMIC_SEQ_CST) != 0) {
++        AskStop(block);
++    }
++}
++
++bool MutexOn() {
++    static const bool on = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("sys.gammaos.azahar_nano.nce_mutex", v);
++        return v[0] != '0';
++    }();
++    return on && state == State::Up && !inproc;
++}
++
++void NoteMutex(u32 process_id, u32 handle) {
++    if (process_id != g_mutex_process) {
++        g_mutex_handles.clear();
++        g_mutex_process = process_id;
++    }
++    if (g_mutex_handles.size() < NATIVE_MOST_MUTEXES &&
++        std::find(g_mutex_handles.begin(), g_mutex_handles.end(), handle) == g_mutex_handles.end()) {
++        g_mutex_handles.push_back(handle);
++    }
++    g_mutexes_stale = true;
++}
++
++void MarkMutexesStale() {
++    g_mutexes_stale = true;
++}
++
++bool MutexesStale() {
++    return g_mutexes_stale;
++}
++
++const std::vector<u32>& MutexHandles(u32 process_id) {
++    if (process_id != g_mutex_process) {
++        g_mutex_handles.clear();
++        g_mutex_process = process_id;
++    }
++    return g_mutex_handles;
++}
++
++void PublishMutexes(const std::vector<MutexState>& mutexes) {
++    if (state != State::Up) {
++        return;
++    }
++    const u32 n = static_cast<u32>(std::min<std::size_t>(mutexes.size(), NATIVE_MOST_MUTEXES));
++    for (u32 i = 0; i < n; i++) {
++        shared->mutexes[i] = NativeMutex{mutexes[i].handle, mutexes[i].lock_count,
++                                         mutexes[i].owner, mutexes[i].waiters ? 1u : 0u};
++    }
++    shared->mutex_count = n;
++    shared->mutex_enabled = n != 0 ? 1 : 0;
++    g_mutexes_stale = false;
++}
++
++namespace {
++std::vector<u32> g_event_handles;
++u32 g_event_process = 0;
++} // namespace
++
++bool WaitEventsOn() {
++    static const bool on = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("sys.gammaos.azahar_nano.nce_wait_events", v);
++        return v[0] == '1';
++    }();
++    return on;
++}
++
++bool EventsOn() {
++    static const bool on = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("sys.gammaos.azahar_nano.nce_events", v);
++        // (on by default: in Luigi's Mansion: Dark Moon's opening cutscene some 1600 clears and
++        // signals a second no longer leave the guest; the emulator and helper used 1.8 percent
++        // less CPU time at the same frame rate, the Pokemon demo's dialogue on the RG DS 1.2)
++        return v[0] != '0';
++    }();
++    return on && MutexOn();
++}
++
++void NoteEvent(u32 process_id, u32 handle) {
++    if (process_id != g_event_process) {
++        g_event_handles.clear();
++        g_event_process = process_id;
++    }
++    if (g_event_handles.size() < NATIVE_MOST_EVENTS &&
++        std::find(g_event_handles.begin(), g_event_handles.end(), handle) == g_event_handles.end()) {
++        g_event_handles.push_back(handle);
++    }
++}
++
++const std::vector<u32>& EventHandles(u32 process_id) {
++    if (process_id != g_event_process) {
++        g_event_handles.clear();
++        g_event_process = process_id;
++    }
++    return g_event_handles;
++}
++
++void PublishEvents(const std::vector<EventState>& events) {
++    if (state != State::Up) {
++        return;
++    }
++    const u32 n = static_cast<u32>(std::min<std::size_t>(events.size(), NATIVE_MOST_EVENTS));
++    for (u32 i = 0; i < n; i++) {
++        shared->events[i] = NativeEvent{
++            events[i].handle, (events[i].busy ? 1u : 0u) |
++                                  (events[i].signaled && WaitEventsOn() ? 2u : 0u) |
++                                  (events[i].one_shot ? 4u : 0u)};
++    }
++    shared->event_count = n;
++    shared->event_patch = 1;
++}
++
++namespace {
++std::vector<u32> g_arbiter_handles;
++u32 g_arbiter_process = 0;
++} // namespace
++
++bool ArbitrateOn() {
++    static const bool on = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("sys.gammaos.azahar_nano.nce_arbitrate", v);
++        // (on by default: in Super Mario 3D Land some 69 percent of the ArbitrateAddress calls,
++        // 40 percent of all the guest's system calls, are signals no thread waits for, RG52 Mini
++        // 17.12.2026)
++        return v[0] != '0';
++    }();
++    return on && MutexOn();
++}
++
++void NoteArbiter(u32 process_id, u32 handle) {
++    if (process_id != g_arbiter_process) {
++        g_arbiter_handles.clear();
++        g_arbiter_process = process_id;
++    }
++    if (g_arbiter_handles.size() < NATIVE_MOST_ARBITERS &&
++        std::find(g_arbiter_handles.begin(), g_arbiter_handles.end(), handle) ==
++            g_arbiter_handles.end()) {
++        g_arbiter_handles.push_back(handle);
++    }
++}
++
++const std::vector<u32>& ArbiterHandles(u32 process_id) {
++    if (process_id != g_arbiter_process) {
++        g_arbiter_handles.clear();
++        g_arbiter_process = process_id;
++    }
++    return g_arbiter_handles;
++}
++
++void PublishArbiters(const std::vector<u32>& handles, const std::vector<u32>& waits) {
++    if (state != State::Up) {
++        return;
++    }
++    // (the count goes to 0 first: the helper reads it before the list it counts)
++    shared->arbiter_count = 0;
++    if (waits.size() > NATIVE_MOST_ARBITER_WAITS) {
++        shared->arbitrate_patch = 1;
++        return;
++    }
++    for (std::size_t i = 0; i < waits.size(); i++) {
++        shared->arbiter_waits[i] = waits[i];
++    }
++    shared->arbiter_wait_count = static_cast<u32>(waits.size());
++    const u32 n = static_cast<u32>(std::min<std::size_t>(handles.size(), NATIVE_MOST_ARBITERS));
++    for (u32 i = 0; i < n; i++) {
++        shared->arbiters[i] = handles[i];
++    }
++    shared->arbiter_count = n;
++    shared->arbitrate_patch = 1;
++}
++
++void SetMutexThread(u32 thread_id) {
++    if (state == State::Up) {
++        shared->mutex_thread = thread_id;
++    }
++}
++
++u32 MutexesDoneCount() {
++    return state == State::Up ? std::min<u32>(shared->mutex_done_count, NATIVE_MOST_MUTEX_DONE) : 0;
++}
++
++void MutexDone(u32 index, u32& call, u32& handle) {
++    call = shared->mutex_done[index].call;
++    handle = shared->mutex_done[index].handle;
++}
++
++void ClearMutexesDone() {
++    if (state == State::Up) {
++        shared->mutex_done_count = 0;
++    }
++}
++
++bool TakeNudge() {
++    return g_nudged.load(std::memory_order_relaxed) &&
++           g_nudged.exchange(false, std::memory_order_acq_rel);
++}
++
++int CountMode() {
++    static const int mode = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("sys.gammaos.azahar_nano.nce_count", v);
++        // (counting a stretch costs the helper two counter reads, two system calls: on every
++        // stretch Xenoblade Chronicles 3D, some 90 000 stretches a second, ran 10 percent
++        // slower; never counted, a long stretch was charged the host's signals and time off the
++        // CPU as the guest's, and Luigi's Mansion: Dark Moon's frames ran over their refresh in
++        // emulated time. =2: only the stretches likely to be long are counted, the rest charged
++        // at the rate the counted ones measured; that ran Luigi's Mansion's title at 22 percent
++        // where host time ran it at 60. On by default since the helper takes and releases
++        // uncontended mutexes itself: Xenoblade's stops fell from about 112 000 to 12 000 every
++        // two seconds and its counted frame rate equals the uncounted one. =0: never counted.
++        // A counted stretch is charged no more than its host time would give (see RunNative:
++        // nce_charge_min).)
++        return v[0] == '0' ? 0 : v[0] == '2' ? 2 : 1;
++    }();
++    return mode;
++}
++
++Stop Run(u64 budget_ns, u32 work_limit, bool count) {
++    Stop stop;
++    if (state != State::Up) {
++        return stop;
++    }
++    shared->count_work = count ? 1 : 0;
++    // (sys.gammaos.azahar_nano.nce_wait_adapt=0: the helper always looks for a while before it
++    // sleeps, as before)
++    static const bool wait_adapt = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("sys.gammaos.azahar_nano.nce_wait_adapt", v);
++        // (off unless =1: a short stretch took 18.8 us end to end with it on the RP Duo Lite,
++        // 9-12 us without; on the RG DS it made no difference to the Pokemon demo's speed)
++        return v[0] == '1';
++    }();
++    shared->wait_adapt = wait_adapt ? 1u : 0u;
++    shared->work_count = 0;
++    shared->work_limit = work_limit;
++    shared->command = NATIVE_CMD_RUN;
++    // Host time of the stretch: needed to charge it where the guest's work is not counted,
++    // and for the statistics; otherwise not read (see Command).
++    // Measured by the clock only for the statistics; otherwise as Command timed it (its
++    // looks, or the clock where the stretch was long enough to read it).
++    static const bool look_timing = Property("sys.gammaos.azahar_nano.nce_look_timing") != "0";
++    const bool timed = GammaLedger::on || NeedHostTime() || !look_timing;
++    // (sys.gammaos.azahar_nano.nce_lean_clock=1: the clock is read around the stretch only when
++    // its time is used, and the two second window below is looked at every 256 stretches: on
++    // these consoles a clock read is a system call, and three of them for every stretch were
++    // read whether anything used them or not)
++    // (on by default; =0 reads the clock around every stretch as before)
++    static const bool lean_clock = Property("sys.gammaos.azahar_nano.nce_lean_clock") != "0";
++    const bool read_clock = timed || !lean_clock;
++    const u64 begun = read_clock ? NowNs() : 0;
++    if (!Command(budget_ns)) {
++        EndStretch();
++        return stop;
++    }
++    const u64 ended = read_clock ? NowNs() : 0;
++    stop.nanoseconds = timed ? ended - begun : g_command_ns;
++    // (the round trip, for the two second line below: the emulator's own time between one
++    // stretch's end and the next one's start, and how long a short stretch took end to end)
++    static u64 last_ended = 0;
++    static u32 last_kind = 0;
++    if (read_clock) {
++        if (last_ended != 0 && begun > last_ended && begun - last_ended < 1'000'000) {
++            g_between_ns += begun - last_ended;
++            g_between_n++;
++            g_after_ns[last_kind] += begun - last_ended;
++            g_after_n[last_kind]++;
++        }
++        last_ended = ended;
++        if (shared->work_count != 0 && shared->work_count < 300) {
++            g_short_ns += ended - begun;
++            g_short_n++;
++        }
++    } else {
++        last_ended = 0;
++    }
++    EndStretch();
++    stop.reason = shared->stop;
++    stop.value = shared->stop_value;
++    stop.instructions = shared->work_count;
++    last_kind = stop.reason == NATIVE_STOP_SVC ? (stop.value & 0x7Fu) : 0x80u | (stop.reason & 0x7Fu);
++    counts.runs++;
++    counts.nanoseconds += stop.nanoseconds;
++    switch (stop.reason) {
++    case NATIVE_STOP_SVC:
++        counts.calls++;
++        break;
++    case NATIVE_STOP_FAULT:
++        counts.faults++;
++        break;
++    case NATIVE_STOP_PREEMPT:
++        counts.preempts++;
++        break;
++    case NATIVE_STOP_VECTOR:
++        counts.vectors++;
++        break;
++    case NATIVE_STOP_BROKEN:
++        LOG_ERROR(Core_ARM11, "native: the helper broke ({:#x}), back to the recompiler", stop.value);
++        state = State::Off;
++        break;
++    default:
++        counts.others++;
++        break;
++    }
++    // (every two seconds: what ended the stretches, and how many of those stops were signals)
++    if (!lean_clock || (counts.runs & 255) == 0) {
++        static u64 window_start = 0;
++        static Counts last{};
++        static u32 last_signals = 0;
++        const u64 now = NowNs();
++        // (the counts start over when native execution does, and the helper's signal count
++        // with a new helper: the window starts over with them)
++        static u32 last_trap_skips = 0, last_let_go = 0;
++        if (counts.runs < last.runs || counts.calls < last.calls || counts.faults < last.faults ||
++            counts.preempts < last.preempts || counts.others < last.others ||
++            shared->signal_stops < last_signals || shared->trap_skips < last_trap_skips ||
++            shared->stops_let_go < last_let_go) {
++            last = {};
++            last_signals = 0;
++            last_trap_skips = 0;
++            last_let_go = 0;
++            window_start = now;
++        }
++        if (window_start == 0) {
++            window_start = now;
++        } else if (now - window_start >= 2'000'000'000ull) {
++            const u32 signals = shared->signal_stops;
++            const u32 trap_skips = shared->trap_skips, let_go = shared->stops_let_go;
++            LOG_INFO(Core_ARM11,
++                     "native stops in {:.1f} s: {} stretches, {} system calls, {} faults, {} "
++                     "preempts, {} other; {} of them by a signal; signals that did not stop: {} "
++                     "conditional breakpoints passed, {} stop requests let go; emulator between "
++                     "stretches {:.2f} us avg, a stretch of under 300 instructions {:.2f} us avg ({})",
++                     (now - window_start) / 1e9, counts.runs - last.runs, counts.calls - last.calls,
++                     counts.faults - last.faults, counts.preempts - last.preempts,
++                     counts.others - last.others, signals - last_signals,
++                     trap_skips - last_trap_skips, let_go - last_let_go,
++                     g_between_n ? g_between_ns / 1e3 / g_between_n : 0.0,
++                     g_short_n ? g_short_ns / 1e3 / g_short_n : 0.0, g_short_n);
++            // (short vector code, where the game has any: how often the helper ran its rewritten
++            // copy of it and how often the recompiler had to)
++            static u32 last_entries = 0, last_handed = 0;
++            const u32 entries = shared->vector_entries, handed = shared->vector_handed;
++            if (entries < last_entries || handed < last_handed) {
++                last_entries = last_handed = 0; // (a new helper counts from nothing)
++            }
++            if (entries != last_entries || handed != last_handed) {
++                LOG_INFO(Core_ARM11,
++                         "native short vectors in {:.1f} s: {} runs of rewritten code, {} handed to "
++                         "the recompiler; {} status register writes patched, {} pieces rewritten, {} "
++                         "refused",
++                         (now - window_start) / 1e9, entries - last_entries, handed - last_handed,
++                         shared->vector_sites, shared->vector_regions, shared->vector_refused);
++            }
++            last_entries = entries;
++            last_handed = handed;
++            static u32 last_answers = 0;
++            const u32 answers = shared->arbiter_answers;
++            if (answers < last_answers) {
++                last_answers = 0;
++            }
++            if (answers != last_answers) {
++                LOG_INFO(Core_ARM11, "native: {} ArbitrateAddress signals answered in the helper in {:.1f} s",
++                         answers - last_answers, (now - window_start) / 1e9);
++            }
++            last_answers = answers;
++            {
++                // (svc_stats: where the emulator's time between stretches went, by what stopped
++                // the guest, the costliest first; and the clock reads that did not stop it)
++                std::vector<std::pair<u64, u32>> kinds;
++                for (u32 k = 0; k < g_after_n.size(); k++) {
++                    if (g_after_n[k] != 0) {
++                        kinds.emplace_back(g_after_ns[k], k);
++                    }
++                }
++                std::sort(kinds.begin(), kinds.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
++                std::string text;
++                for (std::size_t i = 0; i < kinds.size() && i < 12; i++) {
++                    const u32 k = kinds[i].second;
++                    text += fmt::format(" {}{:02X}:{}x{:.2f}us={:.1f}ms", (k & 0x80u) ? "stop" : "", k & 0x7Fu,
++                                        g_after_n[k], g_after_ns[k] / 1e3 / g_after_n[k], g_after_ns[k] / 1e6);
++                }
++                static u64 last_clock_answers = 0, last_clock_left = 0;
++                if (!text.empty() || g_clock_answers != last_clock_answers) {
++                    LOG_INFO(Core_ARM11,
++                             "native: in {:.1f} s stretches {:.1f} ms, emulator between them {:.1f} ms, clock "
++                             "reads answered in the guest {} (past the bound, left to the emulator {}); emulator "
++                             "time by what stopped the guest (call number, or stop reason):{}",
++                             (now - window_start) / 1e9, (counts.nanoseconds - last.nanoseconds) / 1e6,
++                             g_between_ns / 1e6, g_clock_answers - last_clock_answers, g_clock_left - last_clock_left,
++                             text);
++                }
++                last_clock_answers = g_clock_answers;
++                last_clock_left = g_clock_left;
++                g_after_ns.fill(0);
++                g_after_n.fill(0);
++            }
++            g_between_ns = g_between_n = g_short_ns = g_short_n = 0;
++            last = counts;
++            last_signals = signals;
++            last_trap_skips = trap_skips;
++            last_let_go = let_go;
++            window_start = now;
++        }
++    }
++    return stop;
++}
++
++u32 CodeWord(u32 address, u32 word) {
++    // (a patched site holds a branch)
++    if (state != State::Up || ((word & 0x0E000000) != 0x0A000000 && word != kFpscrTrap)) {
++        return word;
++    }
++    const u32 noted = shared->site_count;
++    const u32 count = noted < NATIVE_MOST_SITES ? noted : NATIVE_MOST_SITES;
++    for (u32 i = 0; i < count; i++) {
++        const NativeSite& site = shared->sites[i];
++        if (site.address == address && site.patched == word) {
++            return site.original;
++        }
++    }
++    return word;
++}
++
++void GiveCodeBack(Memory::MemorySystem& memory) {
++    if (state != State::Up || shared->site_count == 0) {
++        return;
++    }
++    const u32 noted = shared->site_count;
++    const u32 count = noted < NATIVE_MOST_SITES ? noted : NATIVE_MOST_SITES;
++    u32 given = 0;
++    for (u32 i = 0; i < count; i++) {
++        const NativeSite& site = shared->sites[i];
++        u8* const at = memory.GetPointer(site.address);
++        u32 word = 0;
++        if (at) {
++            std::memcpy(&word, at, 4);
++        }
++        if (at && word == site.patched) {
++            std::memcpy(at, &site.original, 4);
++            given++;
++        }
++    }
++    shared->command = NATIVE_CMD_FORGET_SITES;
++    Command(0);
++    // (the status register writes among them do not trap: they are found again before the
++    // guest next runs, see WatchCode)
++    g_code_unseen = true;
++    LOG_INFO(Core_ARM11, "native: {} of {} patched call sites given their instruction back", given, count);
++}
++
++void CodeChanged(u32 address, u32 bytes) {
++    if (state != State::Up || !bound_once) {
++        return;
++    }
++    shared->runs[0] = NativeRun{address, bytes, 0};
++    shared->command = NATIVE_CMD_FLUSH_CODE;
++    Command(0);
++}
++
++void WatchCode(u32 address, u32 bytes) {
++    if (state != State::Up || !bound_once || bytes == 0) {
++        return;
++    }
++    if (address == g_code_address && bytes == g_code_bytes && !g_code_unseen) {
++        return;
++    }
++    g_code_address = address;
++    g_code_bytes = bytes;
++    g_code_unseen = false;
++    static const bool on = Property("sys.gammaos.azahar_nano.nce_vector") != "0";
++    if (!on) {
++        return;
++    }
++    const u32 before = shared->vector_sites;
++    shared->runs[0] = NativeRun{address, bytes, 0};
++    shared->command = NATIVE_CMD_SCAN_CODE;
++    if (!Command(0)) {
++        return;
++    }
++    if (const u32 found = shared->vector_sites - before; found != 0) {
++        LOG_INFO(Core_ARM11,
++                 "native: {} writes of the floating point status register patched in the code at "
++                 "{:08X} ({} bytes)",
++                 found, address, bytes);
++    }
++}
++
++Counts TakeCounts() {
++    const Counts taken = counts;
++    counts = {};
++    return taken;
++}
++
++} // namespace Core::Native
+diff --git a/src/core/arm/native/native_link.h b/src/core/arm/native/native_link.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..4b01befd64495f91a53c790f13f8c1e72c718967
+--- /dev/null
++++ b/src/core/arm/native/native_link.h
+@@ -0,0 +1,161 @@
++// GammaOS: native execution of the guest's ARM code (see native_shared.h). The emulator's end:
++// starts the helper process, keeps its view of the guest's memory in step with one page
++// table's, and runs the guest in it.
++
++#pragma once
++
++#include <array>
++#include <memory>
++#include <vector>
++
++#include "common/common_types.h"
++#include "core/arm/native/native_shared.h"
++
++namespace Memory {
++struct PageTable;
++class MemorySystem;
++} // namespace Memory
++
++namespace Core::Native {
++
++/// Asked for (sys.gammaos.azahar_nano.nce=1) and the helper is up. The first call starts it.
++bool Ready();
++
++/// Whether native execution is asked for (the same switches Ready reads), without starting the
++/// helper: for work that only the recompiler needs, which can be left out when the guest runs
++/// natively.
++bool Asked();
++
++/// The helper's view is this page table's and up to date. False for any page table but the
++/// one the view was made for (the first that asked, the application's; when that one is gone,
++/// after a save state load for one, the next that asks), which then runs recompiled.
++bool Bind(Memory::MemorySystem& memory, const std::shared_ptr<Memory::PageTable>& page_table);
++
++struct Stop {
++    u32 reason = NATIVE_STOP_BROKEN;
++    u32 value = 0;
++    /// Host time the guest ran for
++    u64 nanoseconds = 0;
++    /// Instructions the guest ran, as the host CPU counted them (0: not counted)
++    u32 instructions = 0;
++};
++
++/// Before a stretch's Bind and Run: from here on a change of the view made by another thread
++/// (the GPU worker, for the pages the rasterizer caches) stops the guest and waits for it, so
++/// no guest code runs on a view that lacks the change. Run ends it; EndStretch does where
++/// Run is not reached.
++void BeginStretch();
++void EndStretch();
++
++/// Called by whoever changed the bound view, after the change is noted: returns at once on
++/// the emulation thread, elsewhere once no stretch that began before the note is running.
++void ViewChanged();
++
++/// The registers the guest is entered with and comes back with
++NativeContext& Context();
++
++/// Runs the guest from Context() until it stops by itself or `budget_ns` is over; `count`: the
++/// helper counts the instructions the stretch runs (Stop::instructions).
++Stop Run(u64 budget_ns, u32 work_limit = 0, bool count = false);
++
++/// How stretches are to be counted (sys.gammaos.azahar_nano.nce_count): 0 never, 1 every one,
++/// 2 (default) the ones that are likely long (see the native run loop).
++int CountMode();
++
++/// For the next Run: the emulated clock as the stretch begins and the host time a tick of it
++/// takes. A clock read the helper answers in the stretch counts from these.
++void SetClock(u64 base_ticks, double ns_per_tick, u64 limit_ticks = ~0ull);
++
++/// After a Run: the latest emulated clock the helper gave out in the stretch (the base when it
++/// gave none). The stretch is to be charged at least up to it.
++u64 ClockGiven();
++/// Stop requests that met the helper's own code and were dropped there, counted since it started
++u32 StopsLetGo();
++/// Before a stretch: whether the thread that runs is the only one of its core that could run
++/// (a sleep inside the clock's bound is then answered in the helper); on unless
++/// sys.gammaos.azahar_nano.nce_sleep=0, and only with the clock's bound
++void SetSleepAlone(bool alone);
++/// After a stretch: emulated ticks of the sleeps the helper answered in it
++u64 ClockSlept();
++
++/// From any thread (the GPU worker, when it has an interrupt for the guest): the stretch that
++/// is open, if any, is asked to stop, and the run of stretches for the current slice ends at
++/// TakeNudge, so the core's loop hands the interrupt over without waiting out the slice.
++void Nudge();
++
++/// On the emulation thread, between stretches: whether a Nudge came since the last look.
++bool TakeNudge();
++
++/// The mutexes the helper may take and release without a stop (sys.gammaos.azahar_nano.
++/// nce_mutex=0: none). The system calls the emulator serves note the handles the game uses
++/// (NoteMutex) and mark the table stale (any of them may change a mutex); before a stretch the
++/// native run loop publishes it again when stale (MutexHandles, PublishMutexes) and names the
++/// thread that runs; after it, the helper's takes and releases are done on the kernel's
++/// mutexes in order (MutexesDone, ClearMutexesDone).
++struct MutexState {
++    u32 handle;
++    u32 lock_count;
++    u32 owner;
++    bool waiters;
++};
++bool MutexOn();
++void NoteMutex(u32 process_id, u32 handle);
++void MarkMutexesStale();
++bool MutexesStale();
++const std::vector<u32>& MutexHandles(u32 process_id);
++void PublishMutexes(const std::vector<MutexState>& mutexes);
++/// Events the helper may clear and, when nobody would notice, signal itself (with the mutexes'
++/// list of what it did): on unless sys.gammaos.azahar_nano.nce_events=0, with the mutexes.
++struct EventState {
++    u32 handle;
++    bool busy;      ///< a signal must go to the emulator (waiters, an HLE listener, a pulse event)
++    bool signaled;  ///< a take may be answered in the helper (only with nce_wait_events)
++    bool one_shot;  ///< a take clears it
++};
++/// Whether a WaitSynchronization1 on a signalled event may be answered in the helper
++/// (sys.gammaos.azahar_nano.nce_wait_events=1)
++bool WaitEventsOn();
++bool EventsOn();
++void NoteEvent(u32 process_id, u32 handle);
++const std::vector<u32>& EventHandles(u32 process_id);
++void PublishEvents(const std::vector<EventState>& events);
++/// Address arbiters the helper may answer a signal of that wakes nobody (ArbitrateAddress with
++/// type 0 on an address no thread waits on): on unless sys.gammaos.azahar_nano.nce_arbitrate=0,
++/// with the mutexes. `waits`: every address a thread waits on under any of `handles` (more than
++/// the helper's table holds: nothing is answered in that stretch)
++bool ArbitrateOn();
++void NoteArbiter(u32 process_id, u32 handle);
++const std::vector<u32>& ArbiterHandles(u32 process_id);
++void PublishArbiters(const std::vector<u32>& handles, const std::vector<u32>& waits);
++void SetMutexThread(u32 thread_id);
++u32 MutexesDoneCount();
++void MutexDone(u32 index, u32& call, u32& handle);
++void ClearMutexesDone();
++
++/// A word of the guest's code as the program has it: where the helper patched a system call
++/// site, the instruction that was there.
++u32 CodeWord(u32 address, u32 word);
++
++/// Gives every patched site its instruction back (before the guest's memory is written to a
++/// save state). The helper patches them again as they trap.
++void GiveCodeBack(Memory::MemorySystem& memory);
++
++/// The guest's code in [address, address + bytes) changed
++void CodeChanged(u32 address, u32 bytes);
++
++/// The program's code is [address, address + bytes) (its text segment), called once the view is
++/// bound and before the guest runs: the helper finds every write of the floating point status
++/// register in it and gives it a trampoline (see NATIVE_VECTOR_BITS), now when the code or the
++/// view is new, and again whenever the patched sites were given back (a save state) or
++/// forgotten. sys.gammaos.azahar_nano.nce_vector=0: not done (the guest's short vector code then
++/// computes one element, as before; for comparisons only).
++void WatchCode(u32 address, u32 bytes);
++
++/// For the log: runs, by what stopped them
++struct Counts {
++    u64 runs = 0, calls = 0, faults = 0, preempts = 0, others = 0, nanoseconds = 0, map_commands = 0,
++        pages_sent = 0, vectors = 0;
++};
++Counts TakeCounts();
++
++} // namespace Core::Native
+diff --git a/src/core/arm/native/native_shared.h b/src/core/arm/native/native_shared.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..150d264de2e2c528eb32105e63d50d38e96653f4
+--- /dev/null
++++ b/src/core/arm/native/native_shared.h
+@@ -0,0 +1,253 @@
++// GammaOS: native execution of the guest's ARM code on hosts whose CPU runs AArch32.
++// What the emulator (64-bit) and its helper process (32-bit ARM) share: one block of memory,
++// laid out the same for both.
++
++#pragma once
++
++#include <stdint.h>
++
++/// (the number counts the layouts of this block: a helper of another one does not start)
++#define NATIVE_SHARED_MAGIC 0x354E5A41u /* "AZN5" */
++#define NATIVE_SHARED_BYTES 65536u
++/// Guest addresses from here on are never mapped in the helper: its own code, stacks and this
++/// block live above.
++#define NATIVE_GUEST_END 0x40000000u
++
++/// Where the helper keeps the trampolines of patched system call sites: guest addresses no
++/// program of the console's has anything at, within a branch's reach of its code.
++#define NATIVE_TRAMPOLINES 0x00010000u
++#define NATIVE_TRAMPOLINES_END 0x00090000u
++#define NATIVE_TRAMPOLINE_BYTES 128u
++/// Behind the trampolines, up to where the console's programs begin: the helper's own copies of
++/// the guest's short vector code, rewritten for a host CPU that has no short vectors (see
++/// NATIVE_VECTOR_BITS)
++#define NATIVE_REGIONS NATIVE_TRAMPOLINES_END
++#define NATIVE_REGIONS_END 0x00100000u
++
++/// The vector length (bits 16-18) and stride (bits 20-21) of the floating point status and
++/// control register. The console's CPU repeats an arithmetic instruction over a row of registers
++/// while they are set ("short vectors"); a 64-bit host CPU running 32-bit code ignores them and
++/// computes the first element only. The guest never runs as it is with any of them set: the
++/// helper catches every write of the register (the instructions are found ahead and replaced by
++/// a branch, like a system call's) and either runs its own rewritten copy of the code that
++/// follows, each vector instruction spelled out element by element, or hands the guest to the
++/// recompiler, which knows short vectors, until the bits are clear again.
++#define NATIVE_VECTOR_BITS 0x00370000u
++
++enum NativeCommand {
++    NATIVE_CMD_NONE = 0,
++    /// Run the guest from `context` until something stops it
++    NATIVE_CMD_RUN = 1,
++    /// Apply `runs` to the helper's view of the guest's memory
++    NATIVE_CMD_MAP = 2,
++    NATIVE_CMD_EXIT = 3,
++    /// The patched sites have been given their own words back by the emulator: forget them
++    NATIVE_CMD_FORGET_SITES = 4,
++    /// The guest's code in runs[0] (first_page: address, count: bytes) was written from
++    /// outside the helper: the host CPU must not run what it remembers of it
++    NATIVE_CMD_FLUSH_CODE = 5,
++    /// The guest's program code is in runs[0] (first_page: address, count: bytes): every write
++    /// of the floating point status register in it gets its trampoline (see NATIVE_VECTOR_BITS)
++    NATIVE_CMD_SCAN_CODE = 6,
++};
++
++enum NativeStop {
++    NATIVE_STOP_NONE = 0,
++    /// A system call of the guest's; `stop_value` is its number, the context goes on behind it
++    NATIVE_STOP_SVC = 1,
++    /// An access the view does not allow; `stop_value` is the address
++    NATIVE_STOP_FAULT = 2,
++    /// The emulator asked for the guest to be stopped
++    NATIVE_STOP_PREEMPT = 3,
++    /// An instruction the host does not run (`stop_value`: the signal)
++    NATIVE_STOP_OTHER = 4,
++    /// The helper itself failed
++    NATIVE_STOP_BROKEN = 5,
++    /// The guest is about to compute with short vectors (or was entered with them set) in code
++    /// the helper has no rewritten copy of: the recompiler runs it (`stop_value`: the address)
++    NATIVE_STOP_VECTOR = 6,
++};
++
++struct NativeContext {
++    uint32_t r[16];
++    uint32_t cpsr;
++    uint32_t fpscr;
++    /// The read-only thread register (CP15 c13, c0, 3)
++    uint32_t thread_ro;
++    /// The thread register the program may write (CP15 c13, c0, 2)
++    uint32_t thread_rw;
++    uint64_t d[16];
++};
++
++/// Pages [first_page, first_page + count): `state` as FastmemView keeps it for the first of
++/// them (0 nothing; else protection in bits 0-1 and the page of the memory file + 1 above),
++/// the file pages of the others following on.
++struct NativeRun {
++    uint32_t first_page;
++    uint32_t count;
++    uint32_t state;
++};
++
++#define NATIVE_MOST_RUNS 600u
++
++/// A system call instruction of the guest's (ARM state) that the helper replaced by a branch
++/// to a trampoline, so the call no longer traps. Whoever reads the guest's code for another
++/// purpose (the recompiler, a save state) wants `original` where memory holds `patched`.
++struct NativeSite {
++    uint32_t address;
++    uint32_t original;
++    uint32_t patched;
++};
++
++#define NATIVE_MOST_SITES 4000u
++
++/// A mutex of the guest's as the emulator's kernel has it (see NativeShared::mutexes)
++struct NativeMutex {
++    uint32_t handle;
++    uint32_t lock_count;
++    uint32_t owner;   /* thread id of the holder, 0 for none */
++    uint32_t waiters; /* threads waiting for it (0: none) */
++};
++
++/// A take (0x24) or release (0x14) the helper did on a mutex
++struct NativeMutexDone {
++    uint32_t call;
++    uint32_t handle;
++};
++
++#define NATIVE_MOST_MUTEXES 32u
++#define NATIVE_MOST_MUTEX_DONE 512u
++
++/// An event of the guest's the helper may clear (0x19) or signal (0x18) itself: `busy` is set
++/// when a signal has to go to the emulator (threads wait on it, an HLE service listens to it,
++/// or it is a pulse event); a clear never does
++struct NativeEvent {
++    uint32_t handle;
++    /// bit 0: a signal must go to the emulator; bit 1: signalled now; bit 2: one-shot (a take
++    /// clears it). A WaitSynchronization1 (0x24) on a signalled event is answered in the helper
++    /// when the emulator sets bit 1 (sys.gammaos.azahar_nano.nce_wait_events)
++    uint32_t busy;
++};
++
++#define NATIVE_MOST_EVENTS 32u
++#define NATIVE_MOST_ARBITERS 8u
++#define NATIVE_MOST_ARBITER_WAITS 128u
++
++struct NativeShared {
++    uint32_t magic;
++    /// Raised by the emulator for every command
++    volatile uint32_t asked;
++    /// Set to `asked` by the helper when the command is done
++    volatile uint32_t done;
++    /// Either side sets its own before it sleeps on the other's word (futex)
++    volatile uint32_t helper_sleeps;
++    volatile uint32_t emulator_sleeps;
++    uint32_t command;
++    uint32_t stop;
++    uint32_t stop_value;
++    uint32_t helper_pid;
++    uint32_t helper_tid;
++    uint32_t run_count;
++    /// Instructions the guest ran in the stretch just ended, as the host CPU counts them
++    /// (user mode only), if `count_work` asked for it and the kernel allows it; else 0
++    uint32_t work_count;
++    /// Emulator's own (the helper does not look at them): a stretch of guest code is under
++    /// way or about to be, and how many have begun
++    volatile uint32_t stretch_open;
++    volatile uint32_t stretches;
++    struct NativeContext context;
++    struct NativeRun runs[NATIVE_MOST_RUNS];
++    /// Written by the helper only (count last), read by the emulator
++    volatile uint32_t site_count;
++    /// Set by the emulator: stretches are to be counted (see work_count)
++    uint32_t count_work;
++    struct NativeSite sites[NATIVE_MOST_SITES];
++    /// Set by the emulator: the helper's wait for the next command looks for a while only as
++    /// long as an answer to what stopped the guest usually takes (see the helper's main loop)
++    uint32_t wait_adapt;
++    /// Set by the emulator, 0 for none: the guest is stopped once it has run this many
++    /// instructions (the helper's instruction counter, armed to overflow there, raises the
++    /// same stop as the time budget); work_count then holds what it ran
++    uint32_t work_limit;
++    /// Written by the helper: stops that came by a signal (every stop but a patched call)
++    volatile uint32_t signal_stops;
++    /// Set by the emulator, 0 for off: a clock read (system call 0x28) at a patched site is
++    /// answered in the helper and the guest goes on, without a stop (see clock trampolines in
++    /// the helper)
++    uint32_t clock_in_helper;
++    /// Set by the emulator before a stretch: emulated ticks per tick of the host CPU's virtual
++    /// counter, in 16.16 fixed point
++    uint32_t clock_mul;
++    /// Set by the emulator before a stretch: the emulated clock as the stretch begins
++    uint64_t clock_base;
++    /// Written by the helper after a stretch: the latest clock it gave out in it (clock_base
++    /// when none), and how many reads it answered
++    uint64_t clock_given;
++    /// Set by the emulator before a stretch: the latest clock a read may be answered (the core's
++    /// next event); ~0 for no bound
++    uint64_t clock_limit;
++    uint32_t clock_answers;
++    /// Set by the emulator before a stretch: 1 when the guest thread that runs is the only one
++    /// of its core that could run, so a sleep that ends before clock_limit changes nothing but
++    /// the clock (a SleepThread at a patched site is then answered in the helper)
++    uint32_t sleep_alone;
++    /// Written by the helper after a stretch: emulated ticks the sleeps it answered took
++    uint64_t clock_slept;
++    /// Written by the helper after a stretch: sleeps it answered
++    uint32_t sleeps_answered;
++    /// Written by the helper as it starts: the host counter's frequency in Hz
++    uint32_t counter_hz;
++    /// Written by the helper: conditional breakpoints passed over by a signal (their condition
++    /// did not hold), and stop requests that met the helper's own code and were let go
++    volatile uint32_t trap_skips;
++    volatile uint32_t stops_let_go;
++    /// Set by the emulator, 0 for off: a conditional breakpoint that traps once becomes a branch
++    /// on its condition to a trampoline that holds it, so the guest passes it for nothing
++    uint32_t patch_breakpoints;
++    /// Mutexes the helper may take and release itself (system calls 0x24 WaitSynchronization1
++    /// and 0x14 ReleaseMutex at patched sites), as the emulator's kernel has them: set by the
++    /// emulator before a stretch and kept up to date by the helper during it (see the helper's
++    /// native_mutex_* routines). `mutex_thread` is the id of the guest thread the stretch runs.
++    uint32_t mutex_enabled;
++    uint32_t mutex_thread;
++    uint32_t mutex_count;
++    struct NativeMutex mutexes[NATIVE_MOST_MUTEXES];
++    /// Written by the helper: what it did, in order (system call number, handle), for the
++    /// emulator to do the same on its kernel objects after the stretch
++    uint32_t mutex_done_count;
++    struct NativeMutexDone mutex_done[NATIVE_MOST_MUTEX_DONE];
++    /// Set by the emulator, 0 for off: event calls (0x18 SignalEvent, 0x19 ClearEvent) at a
++    /// call site get the event trampoline when the site is first met (see native_event_*)
++    uint32_t event_patch;
++    /// Set by the emulator, 0 for off: SleepThread (0x0A) call sites get the sleep trampoline
++    /// when the site is first met (see native_sleep_entry)
++    uint32_t sleep_patch;
++    /// Events as the emulator's kernel has them, set before every stretch; what the helper
++    /// does on them goes into mutex_done with the call's number, in order with the mutexes
++    uint32_t event_count;
++    struct NativeEvent events[NATIVE_MOST_EVENTS];
++    /// Written by the helper, for the log (see NATIVE_VECTOR_BITS): writes of the floating point
++    /// status register given a trampoline, rewritten copies of short vector code made, times one
++    /// was run, times the guest was handed to the emulator instead, and copies that could not
++    /// be made
++    volatile uint32_t vector_sites;
++    volatile uint32_t vector_regions;
++    volatile uint32_t vector_entries;
++    volatile uint32_t vector_handed;
++    volatile uint32_t vector_refused;
++    /// Set by the emulator, 0 for off: ArbitrateAddress (0x22) call sites get the arbitration
++    /// trampoline when the site is first met (see native_arbitrate_entry)
++    uint32_t arbitrate_patch;
++    /// Set by the emulator before a stretch: the address arbiters (handles) the helper may answer
++    /// a signal of, and every address a thread waits on under any of them. A signal (type 0) of
++    /// one of these arbiters on an address not in the list wakes nobody and changes nothing in
++    /// the kernel: the helper answers it (r0 = 0) and the guest goes on. No arbiters: nothing is
++    /// answered (also so when the thread that runs has a priority of 49 or lower: a signal that
++    /// wakes nobody costs such a thread 1614 ticks in the emulator).
++    uint32_t arbiter_count;
++    uint32_t arbiters[NATIVE_MOST_ARBITERS];
++    uint32_t arbiter_wait_count;
++    uint32_t arbiter_waits[NATIVE_MOST_ARBITER_WAITS];
++    /// Written by the helper: the signals it answered
++    volatile uint32_t arbiter_answers;
++};
+diff --git a/src/core/core.cpp b/src/core/core.cpp
+index 201e2d4c83bbef9c15537c00c73b70189a03b639..cca8391c534c1ef7bd3b9c083fb58a25dce67915 100644
+--- a/src/core/core.cpp
++++ b/src/core/core.cpp
+@@ -33,6 +33,7 @@
+ #include "core/arm/fastinterp/fastinterp.h"
+ #endif
+ #include "core/cheats/cheats.h"
++#include "core/arm/native/native_link.h"
+ #include "core/core.h"
+ #include "core/arm/dynarmic/arm_dynarmic.h"
+ #include <algorithm>
+@@ -1514,6 +1515,20 @@ void System::GammaJitWarm(bool after_load) {
+     if (!Settings::values.gammaos_jit_warmup || !app_loader) {
+         return;
+     }
++    // Under native execution the guest's code runs as it is: the recompiler only takes the
++    // stretches handed back, and most of the saved blocks are never run (GammaOS: compiling
++    // them took 6 to 9 ms of every frame for the first seconds after a state load).
++    // sys.gammaos.azahar_nano.jit_warm_nce=1 keeps the warm-up (A/B). The saved lists are
++    // still added to (GammaJitSave merges), so they stay whole for the recompiler.
++    static const bool warm_under_native = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("sys.gammaos.azahar_nano.jit_warm_nce", v);
++        return v[0] == '1';
++    }();
++    if (!warm_under_native && Core::Native::Asked()) {
++        LOG_INFO(Core, "JIT warm-up: left out, the guest runs natively");
++        return;
++    }
+     u64 title_id{};
+     app_loader->ReadProgramId(title_id);
+     gamma_jit_pending.resize(cpu_cores.size());
+diff --git a/src/core/memory.cpp b/src/core/memory.cpp
+index 0969bead5c504a40772a38c77a9e94a4652d6974..9e6904db3f01d2cafe442a5661c579f83fa524da 100644
+--- a/src/core/memory.cpp
++++ b/src/core/memory.cpp
+@@ -6,10 +6,13 @@
+ #include <array>
+ #include <csignal>
+ #include <cstring>
++#include <atomic>
+ #include <memory>
++#include <mutex>
+ #include <vector>
+ #include <sys/mman.h>
+ #include <sys/syscall.h>
++#include <sys/system_properties.h>
+ #include <unistd.h>
+ #include <boost/serialization/array.hpp>
+ #include <boost/serialization/binary_object.hpp>
+@@ -24,6 +27,7 @@
+ #include "common/swap.h"
+ #include "core/arm/arm_interface.h"
+ #include "core/arm/exception_handler.h"
++#include "core/arm/native/native_link.h"
+ #include "core/core.h"
+ #ifdef ENABLE_GDBSTUB
+ #include "core/gdbstub/gdbstub.h"
+@@ -74,6 +78,7 @@ struct GuestRam {
+     std::size_t size = 0;
+ };
+ GuestRam g_guest_ram; // set by the (single) MemorySystem::Impl
++u32 g_guest_ram_generation = 0; // counts the memory files made (native execution looks at it)
+ 
+ /// Per-page view state: 0 = no access, otherwise (ram page + 1) << 2 | prot.
+ u32 ViewState(u8* write, u8* read, off_t& offset, int& prot) {
+@@ -96,15 +101,42 @@ struct FastmemView;
+ // Inside a FastmemBatch, view changes are collected into runs of consecutive pages and applied
+ // with one mmap per run when the outermost batch ends (marking a texture's pages one by one
+ // was one syscall per page). Only the emulation thread changes page tables.
+-int g_fastmem_batch_depth = 0;
+-std::vector<FastmemView*> g_fastmem_batched;
++// (per thread: the GPU worker changes views for the pages the rasterizer caches while the
++// emulation thread changes them for the guest's mappings; one shared depth and list let one
++// thread's change land in the other's batch)
++thread_local int g_fastmem_batch_depth = 0;
++// (statistics: page map and protection calls made for the views, every thread)
++std::atomic<u64> g_fastmem_page_calls{0};
++// Pages this thread changed in its batch, with their view (their targets are in the views'
++// `state` already).
++thread_local std::vector<std::pair<FastmemView*, u32>> g_fastmem_batched;
++// Native execution: a view the helper mirrors changed in this thread's batch; the helper is told
++// once when the batch ends instead of once for every page (sys.gammaos.azahar_nano.page_batch).
++thread_local bool g_fastmem_batch_view_changed = false;
++// (1: the mapping calls in runs and the helper told once at the batch's end; 2: the mapping calls
++// in runs only, the helper told for every page as before)
++int PageBatchMode() {
++    static const int mode = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("sys.gammaos.azahar_nano.page_batch", v);
++        return v[0] == '1' ? 1 : v[0] == '2' ? 2 : 0;
++    }();
++    return mode;
++}
++bool PageBatchOn() {
++    return PageBatchMode() != 0;
++}
+ 
+ struct FastmemView {
+     u8* base = nullptr;
+     std::vector<u32> state;
+-    // Pages changed while batching (their target is already in `state`).
+-    std::vector<u32> pending;
+-    bool queued = false;
++    // Native execution: the helper process keeps a view like this one. Pages whose state
++    // changed since it was last brought up to date (see NativeViewTake).
++    // (the GPU worker changes views too, for the pages the rasterizer caches: the list is
++    // shared between it and the emulation thread)
++    bool mirrored = false;
++    std::vector<u32> mirror_changed;
++    std::mutex mirror_lock;
+ 
+     FastmemView() : state(PAGE_TABLE_NUM_ENTRIES, 0) {
+         void* p = mmap(nullptr, kFastmemSpan, PROT_NONE,
+@@ -121,7 +153,7 @@ struct FastmemView {
+ 
+     // Applies the pending pages: sorted, then one mmap per run of consecutive pages with the
+     // same protection and consecutive RAM offsets.
+-    void FlushRun() {
++    void FlushRun(std::vector<u32>& pending) {
+         if (pending.empty()) {
+             return;
+         }
+@@ -173,16 +205,26 @@ struct FastmemView {
+         if (have == want) {
+             return;
+         }
++        if (mirrored) {
++            {
++                std::scoped_lock lock{mirror_lock};
++                mirror_changed.push_back(static_cast<u32>(idx));
++            }
++            // (native execution: no guest code goes on running on the view as it was; inside a
++            // batch, once it ends)
++            if (g_fastmem_batch_depth > 0 && PageBatchMode() == 1) {
++                g_fastmem_batch_view_changed = true;
++            } else {
++                Core::Native::ViewChanged();
++            }
++        }
+         if (g_fastmem_batch_depth > 0) {
+             have = want;
+-            pending.push_back(static_cast<u32>(idx));
+-            if (!queued) {
+-                queued = true;
+-                g_fastmem_batched.push_back(this);
+-            }
++            g_fastmem_batched.emplace_back(this, static_cast<u32>(idx));
+             return;
+         }
+         u8* const addr = base + idx * kHostPage;
++        g_fastmem_page_calls.fetch_add(1, std::memory_order_relaxed);
+         if (want == 0) {
+             mmap(addr, kHostPage, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
+                  -1, 0);
+@@ -204,6 +246,77 @@ void SyncFastmemPage(FastmemView* view, std::size_t idx, u8* write, u8* read) {
+     view->Sync(idx, write, read);
+ }
+ 
++int GuestRamFd() {
++    return g_guest_ram.fd;
++}
++
++u32 GuestRamGeneration() {
++    return g_guest_ram_generation;
++}
++
++namespace {
++/// Pages (sorted, each once) as runs of consecutive pages with one protection and consecutive
++/// pages of the memory file: {first page, count, state of the first}.
++void PagesToRuns(const FastmemView& view, const std::vector<u32>& pages,
++                 std::vector<std::array<u32, 3>>& runs) {
++    for (std::size_t i = 0; i < pages.size(); i++) {
++        const u32 idx = pages[i];
++        const u32 st = view.state[idx];
++        if (!runs.empty()) {
++            auto& last = runs.back();
++            const u32 expect = last[2] == 0 ? 0 : last[2] + (last[1] << 2);
++            if (idx == last[0] + last[1] && st == expect) {
++                last[1]++;
++                continue;
++            }
++        }
++        runs.push_back({idx, 1, st});
++    }
++}
++} // namespace
++
++bool NativeViewBegin(MemorySystem& memory, PageTable& page_table,
++                     std::vector<std::array<u32, 3>>& runs) {
++    if (!memory.GetFastmemBase(page_table) || !page_table.fastmem_view) {
++        return false;
++    }
++    FastmemView& view = *page_table.fastmem_view;
++    std::scoped_lock lock{view.mirror_lock};
++    view.mirrored = true;
++    view.mirror_changed.clear();
++    std::vector<u32> pages;
++    for (u32 idx = 0; idx < view.state.size(); idx++) {
++        if (view.state[idx] != 0) {
++            pages.push_back(idx);
++        }
++    }
++    PagesToRuns(view, pages, runs);
++    return true;
++}
++
++void NativeViewEnd(PageTable& page_table) {
++    if (page_table.fastmem_view) {
++        std::scoped_lock lock{page_table.fastmem_view->mirror_lock};
++        page_table.fastmem_view->mirrored = false;
++        page_table.fastmem_view->mirror_changed.clear();
++    }
++}
++
++void NativeViewTake(PageTable& page_table, std::vector<std::array<u32, 3>>& runs) {
++    FastmemView& view = *page_table.fastmem_view;
++    std::vector<u32> changed;
++    {
++        std::scoped_lock lock{view.mirror_lock};
++        if (view.mirror_changed.empty()) {
++            return;
++        }
++        changed.swap(view.mirror_changed);
++    }
++    std::sort(changed.begin(), changed.end());
++    changed.erase(std::unique(changed.begin(), changed.end()), changed.end());
++    PagesToRuns(view, changed, runs);
++}
++
+ /// Collects fastmem view changes made in its scope and applies them at its end.
+ struct FastmemBatch {
+     FastmemBatch() {
+@@ -211,11 +324,22 @@ struct FastmemBatch {
+     }
+     ~FastmemBatch() {
+         if (--g_fastmem_batch_depth == 0) {
+-            for (FastmemView* view : g_fastmem_batched) {
+-                view->FlushRun();
+-                view->queued = false;
++            // (grouped by view, then each view's pages as runs)
++            std::sort(g_fastmem_batched.begin(), g_fastmem_batched.end());
++            std::vector<u32> pages;
++            for (std::size_t i = 0; i < g_fastmem_batched.size();) {
++                FastmemView* const view = g_fastmem_batched[i].first;
++                pages.clear();
++                for (; i < g_fastmem_batched.size() && g_fastmem_batched[i].first == view; i++) {
++                    pages.push_back(g_fastmem_batched[i].second);
++                }
++                view->FlushRun(pages);
+             }
+             g_fastmem_batched.clear();
++            if (g_fastmem_batch_view_changed) {
++                g_fastmem_batch_view_changed = false;
++                Core::Native::ViewChanged();
++            }
+         }
+     }
+     FastmemBatch(const FastmemBatch&) = delete;
+@@ -310,6 +434,7 @@ public:
+                 g_guest_ram = GuestRam{-1, static_cast<u8*>(p), kTotal};
+             } else {
+                 g_guest_ram = GuestRam{fd, static_cast<u8*>(p), kTotal};
++                g_guest_ram_generation++;
+             }
+             base = static_cast<u8*>(p);
+         }
+diff --git a/src/core/memory.h b/src/core/memory.h
+index 91bbb191f8b9e77509ee527d4f89b86c86c4ce89..78224e600be2db6dd11e281c97c5a64d46607ed5 100644
+--- a/src/core/memory.h
++++ b/src/core/memory.h
+@@ -306,6 +306,20 @@ enum class FlushMode {
+     FlushAndInvalidate,
+ };
+ 
++/// GammaOS, native execution: the file all guest memory lives in (-1: none)
++int GuestRamFd();
++/// Changes whenever the emulated system got a new memory file (a reset, a save state load)
++u32 GuestRamGeneration();
++class MemorySystem;
++/// The view of a page table as runs of pages ({first page, count, state of the first}, see
++/// FastmemView), and from then on a note of every page that changes.
++bool NativeViewBegin(MemorySystem& memory, PageTable& page_table,
++                     std::vector<std::array<u32, 3>>& runs);
++/// No more notes for this page table's view
++void NativeViewEnd(PageTable& page_table);
++/// The pages changed since the last call, as runs
++void NativeViewTake(PageTable& page_table, std::vector<std::array<u32, 3>>& runs);
++
+ class MemorySystem {
+ public:
+     explicit MemorySystem(Core::System& system);
+diff --git a/src/core/savestate.cpp b/src/core/savestate.cpp
+index 5a53ffd33f1596d813d079220981ca3e633e840d..67c4775a73743c3e5577752945a9cc43c07ca674 100644
+--- a/src/core/savestate.cpp
++++ b/src/core/savestate.cpp
+@@ -17,6 +17,7 @@
+ #include "common/scm_rev.h"
+ #include "common/swap.h"
+ #include "common/zstd_compression.h"
++#include "core/arm/native/native_link.h"
+ #include "core/core.h"
+ #include "core/loader/loader.h"
+ #include "core/movie.h"
+@@ -475,6 +476,8 @@ void System::SaveState(u32 slot) const {
+     }
+     // GammaOS: one save at a time; the previous one may still be writing.
+     WaitSaveWriter();
++    // (native execution: the state holds the program's own code, not the patched sites)
++    Native::GiveCodeBack(*memory);
+ 
+     // GammaOS: only serializing needs the emulation stopped (1.3 s for Kirby: Planet Robobot's
+     // 295 MB). Compressing and writing run on a writer thread; the file is written under a
+@@ -604,6 +607,8 @@ void System::LoadState(u32 slot) {
+ }
+ 
+ std::vector<u8> System::SaveStateBuffer() const {
++    // (native execution: the state holds the program's own code, not the patched sites)
++    Native::GiveCodeBack(*memory);
+     CSTHeader header{};
+     header.filetype = header_magic_bytes;
+     header.program_id = title_id;
+diff --git a/src/video_core/gpu.cpp b/src/video_core/gpu.cpp
+index f8f53d5caa77295450eb308f286eeb4b1b34e41d..6e02a9eed204976945afc31b5b5726404fb586a5 100644
+--- a/src/video_core/gpu.cpp
++++ b/src/video_core/gpu.cpp
+@@ -28,6 +28,7 @@
+ #include "core/hle/service/plgldr/plgldr.h"
+ #include "core/loader/loader.h"
+ #include "video_core/debug_utils/debug_utils.h"
++#include "core/arm/native/native_link.h"
+ #include "video_core/gpu.h"
+ #include "video_core/gpu_debugger.h"
+ #include "video_core/gpu_impl.h"
+@@ -1246,9 +1247,14 @@ void GPU::SetInterruptHandler(Service::GSP::InterruptHandler handler) {
+                     LOG_INFO(HW_GPU, "gx worker interrupt {} without credit (pending {})",
+                              static_cast<int>(id), a->pending.load());
+                 }
+-                std::scoped_lock lock{a->interrupt_mutex};
+-                a->interrupts.emplace_back(id, delay);
+-                a->interrupt_count.fetch_add(1, std::memory_order_release);
++                {
++                    std::scoped_lock lock{a->interrupt_mutex};
++                    a->interrupts.emplace_back(id, delay);
++                    a->interrupt_count.fetch_add(1, std::memory_order_release);
++                }
++                // (a native stretch running the guest is cut short so the interrupt is handed
++                // over at once, as the recompiler's short runs would)
++                Core::Native::Nudge();
+             } else {
+                 handler(id, delay);
+             }
