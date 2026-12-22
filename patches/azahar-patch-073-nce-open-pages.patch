@@ -1,0 +1,517 @@
+dArkOS: native execution writes the pages the renderer's cache holds directly (open pages)
+
+From GammaOS: azahar-nano 1.0.9's native handling of cached pages (GammaOS-1.5.1 sources;
+OpenCachedPageForWrite, the MakeCachedPageCurrent retry, CheckDirectWrites, g_page_cover_generation),
+as the GammaOS Next session described it on 2026-12-21; ported to this tree on top of 072, which
+had left it out.
+
+Before: a page the renderer's cache holds (a texture or framebuffer sharing a page with the game's
+own data) has no write pointer, so with native execution (049-052) every write to it faulted and
+the recompiler carried the access over, through RasterizerFlushVirtualRegion.
+
+Now, on a native fault on such a page:
+- a page the host GPU holds nothing newer of (its read pointer is set) is opened for direct writes:
+  a copy of the page is kept, the write pointer set, and the access made again natively; one fault
+  per page per open period, at most 2048 pages open;
+- a page the GPU holds newer data of, when the access can concern a surface or a region a queued
+  GPU job is still to write (072's cover map and GpuHeld), is flushed and the access made again
+  natively when the page is readable then; an access beside them still goes to the recompiler,
+  whose access of those bytes alone waits for nothing (072).
+What the game wrote into open pages is found by comparing them with their copies, and the changed
+64-byte runs a surface covers are invalidated: at a GSP cache flush over the regions it names (a
+game has to flush the data cache over what it wrote before the GPU reads it), over every open page
+twice a refresh (VBlankCallback, before and after the first wait for the GPU worker), before a
+state is saved (SaveState, SaveStateBuffer) and before the renderer's cache writes a region back
+(FlushRegion: the game's write is announced first, so the GPU's stale copy does not overwrite it).
+A page the game left alone for 64 checks goes back to faulting on its next write (which opens it
+again), so a page written once and then only read costs no compare. When the GPU comes to hold
+newer data of a page (RasterizerMarkPageReadable, not readable), an open page is shut with it.
+g_page_cover_generation counts, per page, the changes of its cover, so an open page works out
+again which of its cells a surface covers only when something on that page changed.
+
+Switches (environment, as the other azahar_nano ones): sys_gammaos_azahar_nano_direct_writes=0 (no
+page is opened), sys_gammaos_azahar_nano_nce_flush_retry=0 (no flush and retry), both 0 = as 072;
+sys_gammaos_azahar_nano_direct_idle=N (checks before an idle page is closed, 64),
+sys_gammaos_azahar_nano_flush_checks=0 (every open page before every GSP command instead of the
+flushed regions), sys_gammaos_azahar_nano_check_before_flush=0 (FlushRegion does not compare first).
+Log: "direct writes: N pages open now, N opened so far, N closed again idle, N changed runs
+announced" every 2048th check.
+
+Measured on the RG52 Mini, 2026-12-22 (the 1.14 tree with 072 and this patch, built as the image
+does with the 1.14 profile; one core, both switches off against on, two rounds in swapped order,
+NCE on, malisx2, from the owner's states), retro_run calls a second as % of full speed in fast
+forward:
+- the Luigi's Mansion remake 149/148 % -> 154/154 %; RetroArch 128/121 % -> 87/87 % of a core (the
+  emulation thread 81/77 % -> 46/47 %); at the 60 fps limit RetroArch 77/77 % -> 63/63 % of a core;
+- Super Mario 3D Land 198/199 % -> 201/204 %; at the 60 fps limit the same (71/71 % -> 70/70 %);
+- Sonic Generations 140/148 % -> 144/149 %; Castlevania held by the GPU at 99 % either way.
+The picture, three screens per run at 3, 10 and 20 s after the state's load (the cold launches
+after their boot), six games, off against on: the same scenes, no fault. Castlevania's cyan look
+around 20 s into the owner's state is in both and in the 1.14 image's core (screens every 2 s,
+14-26 s, two runs each). No crash lines, the owner's states unchanged.
+
+--- a/src/core/memory.h
++++ b/src/core/memory.h
+@@ -740,6 +740,30 @@
+     /// shares with the game's own data can be told from an access to the surface.
+     void RasterizerNoteSurfaceBytes(PAddr start, u32 size, int delta);
+ 
++    /// GammaOS (073): lets the game write a page directly that the renderer's cache has marked
++    /// but holds nothing newer of (a page a texture shares with the game's own data is
++    /// otherwise a native fault and a recompiler run for every write). A copy of the page is
++    /// kept; what was written is found by comparing (CheckDirectWrites) and announced then,
++    /// where it touches a surface. False if the page is not such a page.
++    bool OpenCachedPageForWrite(VAddr vaddr);
++
++    /// GammaOS (073): a native fault on a page the renderer's cache holds newer data of. The
++    /// page is brought up to date in memory (its GPU data written back), so the access can be
++    /// made again natively instead of by the recompiler. False when that does not make the page
++    /// readable, or when the access concerns no surface and no held region (the recompiler's
++    /// access of those bytes alone waits for nothing, the page's flush for the GPU worker).
++    bool MakeCachedPageCurrent(VAddr vaddr);
++
++    /// GammaOS (073): compares the pages opened for direct writes with their copies and
++    /// announces what was written into a surface. Emulation thread. With lo/hi and
++    /// counted=false: only the open pages over physical [lo, hi), their idle counts kept.
++    void CheckDirectWrites(PAddr lo = 0, PAddr hi = 0xFFFFFFFF, bool counted = true);
++
++    /// GammaOS (073): before the renderer's cache writes GPU data back: what the guest wrote
++    /// straight into open pages is announced first (only on the thread that opens pages; not
++    /// while a check runs). True when anything was announced.
++    bool AnnounceDirectWritesIn(PAddr lo, PAddr hi);
++
+     /// GammaOS fastmem: the base of a 4 GB host view of `page_table`'s guest address space for
+     /// the JIT (created on first use and kept in sync with the table), or null when guest
+     /// memory cannot be mapped twice.
+--- a/src/core/memory.cpp
++++ b/src/core/memory.cpp
+@@ -9,6 +9,7 @@
+ #include <atomic>
+ #include <memory>
+ #include <mutex>
++#include <thread>
+ #include <vector>
+ #include <sys/mman.h>
+ #include <sys/syscall.h>
+@@ -26,6 +27,7 @@
+ #include "common/common_types.h"
+ #include "common/logging/log.h"
+ #include "common/optional_helper.h"
++#include "common/scope_exit.h"
+ #include "common/settings.h"
+ #include "common/swap.h"
+ #include "core/arm/arm_interface.h"
+@@ -512,6 +514,22 @@
+     std::shared_ptr<PageTable> current_page_table = nullptr;
+     RasterizerCacheMarker cache_marker;
+     std::vector<std::shared_ptr<PageTable>> page_table_list;
++    // GammaOS (073): pages opened for direct writes (see OpenCachedPageForWrite)
++    struct OpenPage {
++        std::shared_ptr<PageTable> table;
++        u32 index;
++        std::array<u8, CITRA_PAGE_SIZE> copy;
++        /// The page's 64 byte cells a cached surface covers, as of `mask_generation`
++        u64 covered = 0;
++        u32 mask_generation = ~0u;
++        /// Checks in a row that found the page as it was (see CheckDirectWrites)
++        u32 idle = 0;
++    };
++    std::vector<std::unique_ptr<OpenPage>> open_pages;
++    std::thread::id open_pages_thread{};
++    bool open_pages_thread_set = false;
++    bool in_check = false;
++    u64 open_made = 0, open_announced = 0, open_checks = 0, open_closed = 0;
+     // GammaOS async GPU: the held FCRAM pages by index (see RasterizerHoldRegion): how many
+     // holds each, and whether the renderer's cache wants JIT reads of it direct (while held it
+     // only records its marks here; cache_marker keeps whether it caches the page at all).
+@@ -1556,6 +1574,11 @@
+             if (page_table->attributes[index] != PageType::RasterizerCachedMemory) {
+                 continue;
+             }
++            if (!readable) {
++                // (073: a page opened for direct writes is shut with it: its reads have to be
++                // fetched from the host GPU now)
++                page_table->GetPointerArray()[index] = nullptr;
++            }
+             page_table->SetReadPointer(
+                 index,
+                 readable ? GetPointerForRasterizerCache(vaddr & ~CITRA_PAGE_MASK).GetPtr() : nullptr);
+@@ -1903,6 +1926,10 @@
+ std::atomic<bool> g_cover_ready{false};
+ std::atomic<u64> g_writes_beside_surfaces{0}, g_writes_into_surfaces{0};
+ std::atomic<u64> g_reads_beside_surfaces{0}, g_reads_into_surfaces{0};
++// (073) Per page of main and video memory (64 cells each): raised whenever the cover of one of
++// its cells changes, so a page open for direct writes looks again at which of its cells are
++// covered only when something on that very page changed.
++std::unique_ptr<std::atomic<u32>[]> g_page_cover_generation;
+ 
+ bool CellIndex(PAddr paddr, std::size_t& index) {
+     if (paddr >= FCRAM_PADDR && paddr < FCRAM_N3DS_PADDR_END) {
+@@ -1984,6 +2011,8 @@
+         std::scoped_lock lock{make};
+         if (!g_cover_ready.load(std::memory_order_acquire)) {
+             g_cover_counts = std::make_unique<std::atomic<u16>[]>(kMainCells + kVideoCells);
++            g_page_cover_generation =
++                std::make_unique<std::atomic<u32>[]>((kMainCells + kVideoCells) / 64 + 1);
+             g_cover_ready.store(true, std::memory_order_release);
+         }
+     }
+@@ -1991,6 +2020,9 @@
+     if (!CellIndex(start, first) || !CellIndex(start + size - 1, last) || last < first) {
+         return;
+     }
++    for (std::size_t page = first / 64; page <= last / 64; page++) {
++        g_page_cover_generation[page].fetch_add(1, std::memory_order_relaxed);
++    }
+     // Only the renderer's cache writes these counts, and it runs on one thread at a time (the GPU
+     // worker, or the emulation thread without one): a plain load and store per cell. Readers on
+     // other threads only ever test a count against zero. The NEON loop: eight counts at a time
+@@ -2050,4 +2082,231 @@
+     }
+ }
+ 
++
++// GammaOS azahar-nano 1.0.9, ported to dArkOS (073): native execution and the pages the
++// renderer's cache holds. Such a page faults on every native write (its write pointer is null),
++// and the recompiler carried each one over. A page the GPU holds nothing newer of is opened for
++// direct writes instead (one fault per page per open period); what the guest wrote there is
++// found by comparing the page with a copy and announced where a surface covers it.
++// sys.gammaos.azahar_nano.direct_writes=0 / nce_flush_retry=0 / direct_idle=N / flush_checks=0 /
++// check_before_flush=0 (environment: dots as underscores) as in GammaOS.
++bool MemorySystem::OpenCachedPageForWrite(VAddr vaddr) {
++    static const bool on = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("sys.gammaos.azahar_nano.direct_writes", v);
++        // (GammaOS: Xenoblade Chronicles 3D's lowest frame rate 17-20 with them against 4-15
++        // without)
++        return v[0] != '0';
++    }();
++    auto& table = impl->current_page_table;
++    if (!on || !table || !g_cover_ready.load(std::memory_order_acquire)) {
++        return false;
++    }
++    const u32 index = vaddr >> CITRA_PAGE_BITS;
++    if (table->attributes[index] != PageType::RasterizerCachedMemory) {
++        return false;
++    }
++    u8* const mem = table->GetReadPointerArray()[index];
++    if (mem == nullptr) {
++        return false; // the host GPU holds something newer of it: reads have to be fetched
++    }
++    if (table->GetPointerArray()[index] != nullptr) {
++        return true; // open already
++    }
++    if (impl->open_pages.size() >= 2048) {
++        return false;
++    }
++    auto page = std::make_unique<Impl::OpenPage>();
++    page->table = table;
++    page->index = index;
++    std::memcpy(page->copy.data(), mem, CITRA_PAGE_SIZE);
++    impl->open_pages.push_back(std::move(page));
++    impl->open_made++;
++    if (!impl->open_pages_thread_set) {
++        impl->open_pages_thread = std::this_thread::get_id();
++        impl->open_pages_thread_set = true;
++    }
++    table->pointers[index] = impl->GetPointerForRasterizerCache(vaddr & ~CITRA_PAGE_MASK);
++    return true;
++}
++
++bool MemorySystem::MakeCachedPageCurrent(VAddr vaddr) {
++    static const bool on = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("sys.gammaos.azahar_nano.nce_flush_retry", v);
++        // (GammaOS: the recompiler's first run over code it had not compiled yet took up to
++        // 117 ms in one frame of Xenoblade Chronicles 3D; its lowest second 23.9-26.9 -> 26.9-27.9)
++        return v[0] != '0';
++    }();
++    auto& table = impl->current_page_table;
++    if (!on || !table) {
++        return false;
++    }
++    const u32 index = vaddr >> CITRA_PAGE_BITS;
++    if (table->attributes[index] != PageType::RasterizerCachedMemory ||
++        table->GetReadPointerArray()[index] != nullptr) {
++        return false;
++    }
++    // An access beside every surface on a page one of them shares: the recompiler carries it
++    // over, and its access of these bytes alone waits for nothing (CheckRegion, 072), where the
++    // flush of the whole page below waits for all the GPU worker's queued work (gammaosnext: in
++    // Super Mario 3D Land 4.7 ms a time, some 43 times a second). 8 bytes: the widest single
++    // access; the recompiler handles a wider one whatever it meets.
++    {
++        PAddr paddr = 0;
++        bool known = true;
++        if (vaddr >= LINEAR_HEAP_VADDR && vaddr < LINEAR_HEAP_VADDR_END - 8) {
++            paddr = FCRAM_PADDR + (vaddr - LINEAR_HEAP_VADDR);
++        } else if (vaddr >= NEW_LINEAR_HEAP_VADDR && vaddr < NEW_LINEAR_HEAP_VADDR_END - 8) {
++            paddr = FCRAM_PADDR + (vaddr - NEW_LINEAR_HEAP_VADDR);
++        } else if (vaddr >= VRAM_VADDR && vaddr < VRAM_VADDR_END - 8) {
++            paddr = VRAM_PADDR + (vaddr - VRAM_VADDR);
++        } else {
++            known = false;
++        }
++        if (known && !GpuHeld(paddr, 8) && !ReadMeetsSurface(paddr, 8)) {
++            return false;
++        }
++    }
++    impl->RasterizerFlushVirtualRegion(vaddr & ~CITRA_PAGE_MASK, CITRA_PAGE_SIZE, FlushMode::Flush);
++    // (a page held for a queued GPU job is plain memory again once the flush has waited for it)
++    return (table->attributes[index] == PageType::RasterizerCachedMemory &&
++            table->GetReadPointerArray()[index] != nullptr) ||
++           table->attributes[index] == PageType::Memory;
++}
++
++bool MemorySystem::AnnounceDirectWritesIn(PAddr lo, PAddr hi) {
++    static const bool on = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("sys.gammaos.azahar_nano.check_before_flush", v);
++        return v[0] != '0';
++    }();
++    if (!on || impl->open_pages.empty() || impl->in_check || !impl->open_pages_thread_set ||
++        std::this_thread::get_id() != impl->open_pages_thread) {
++        return false;
++    }
++    const auto before = impl->open_announced;
++    CheckDirectWrites(lo, hi, false);
++    return impl->open_announced != before;
++}
++
++void MemorySystem::CheckDirectWrites(PAddr lo, PAddr hi, bool counted) {
++    auto& pages = impl->open_pages;
++    if (pages.empty() || impl->in_check) {
++        return;
++    }
++    impl->in_check = true;
++    SCOPE_EXIT({ impl->in_check = false; });
++    if (counted) {
++        impl->open_checks++;
++    }
++    static const u32 idle_limit = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("sys.gammaos.azahar_nano.direct_idle", v);
++        return v[0] ? static_cast<u32>(std::atoi(v)) : 64u;
++    }();
++    for (std::size_t n = 0; n < pages.size();) {
++        Impl::OpenPage& page = *pages[n];
++        const VAddr base = static_cast<VAddr>(page.index) << CITRA_PAGE_BITS;
++        const bool known = std::find(impl->page_table_list.begin(), impl->page_table_list.end(),
++                                     page.table) != impl->page_table_list.end();
++        const u8* const mem =
++            known ? impl->GetPointerForRasterizerCache(base).GetPtr() : nullptr;
++        PAddr page_paddr = 0;
++        if (base >= LINEAR_HEAP_VADDR && base < LINEAR_HEAP_VADDR_END) {
++            page_paddr = base - LINEAR_HEAP_VADDR + FCRAM_PADDR;
++        } else if (base >= NEW_LINEAR_HEAP_VADDR && base < NEW_LINEAR_HEAP_VADDR_END) {
++            page_paddr = base - NEW_LINEAR_HEAP_VADDR + FCRAM_PADDR;
++        } else if (base >= VRAM_VADDR && base < VRAM_VADDR_END) {
++            page_paddr = base - VRAM_VADDR + VRAM_PADDR;
++        }
++        // (a check for one write back or one cache flush: only the open pages it covers; their
++        // idle counts stay)
++        if (!counted && (page_paddr == 0 || page_paddr + CITRA_PAGE_SIZE <= lo || page_paddr >= hi)) {
++            n++;
++            continue;
++        }
++        std::size_t first_cell = 0;
++        // Most open pages are not written between two checks: one compare of the whole page
++        // settles those.
++        const bool same = mem != nullptr && std::memcmp(mem, page.copy.data(), CITRA_PAGE_SIZE) == 0;
++        if (same) {
++            page.idle += counted ? 1 : 0;
++        } else if (mem != nullptr && page_paddr != 0 && CellIndex(page_paddr, first_cell)) {
++            // Only the cells a cached surface covers are compared and announced (a write anywhere
++            // else is nobody's business, see WriteMeetsSurface); runs of changed covered cells
++            // are announced as one write each.
++            page.idle = 0;
++            u32 run_start = 0, run_len = 0;
++            const auto announce = [&] {
++                if (run_len != 0) {
++                    impl->open_announced++;
++                    impl->RasterizerFlushVirtualRegion(base + run_start, run_len,
++                                                       FlushMode::Invalidate);
++                    run_len = 0;
++                }
++            };
++            const u32 generation =
++                g_page_cover_generation[first_cell / 64].load(std::memory_order_relaxed);
++            if (page.mask_generation != generation) {
++                page.mask_generation = generation;
++                page.covered = 0;
++                for (u32 cell = 0; cell < CITRA_PAGE_SIZE / 64; cell++) {
++                    if (g_cover_counts[first_cell + cell].load(std::memory_order_relaxed) != 0) {
++                        page.covered |= u64{1} << cell;
++                    }
++                }
++            }
++            for (u32 cell = 0; page.covered != 0 && cell < CITRA_PAGE_SIZE / 64; cell++) {
++                const u32 at = cell * 64;
++                const bool covered = (page.covered >> cell) & 1;
++                if (covered && std::memcmp(mem + at, page.copy.data() + at, 64) != 0) {
++                    if (run_len == 0) {
++                        run_start = at;
++                    }
++                    run_len = at + 64 - run_start;
++                } else {
++                    announce();
++                }
++            }
++            announce();
++            // (the cells no surface covers too, so that the next check can compare the page whole)
++            std::memcpy(page.copy.data(), mem, CITRA_PAGE_SIZE);
++        } else if (mem != nullptr) {
++            // (outside the memory the cells describe: the whole page)
++            page.idle = 0;
++            impl->open_announced++;
++            impl->RasterizerFlushVirtualRegion(base, CITRA_PAGE_SIZE, FlushMode::Invalidate);
++            std::memcpy(page.copy.data(), mem, CITRA_PAGE_SIZE);
++        }
++        // Closed meanwhile (unmarked, marked again, or the GPU now holds something newer)
++        bool open = known &&
++                    page.table->attributes[page.index] == PageType::RasterizerCachedMemory &&
++                    page.table->GetPointerArray()[page.index] != nullptr;
++        // A page the guest has left alone for a while goes back to faulting on its next write
++        // (which opens it again), so a page written once and then only read costs no compare.
++        if (open && idle_limit != 0 && page.idle >= idle_limit) {
++            // (back as a cached page whose memory is current: writes fault, reads go straight to
++            // memory; assigning the write pointer resets the read one too)
++            u8* const read = page.table->GetReadPointerArray()[page.index];
++            page.table->pointers[page.index] = nullptr;
++            page.table->SetReadPointer(page.index, read);
++            impl->open_closed++;
++            open = false;
++        }
++        if (!open) {
++            pages[n] = std::move(pages.back());
++            pages.pop_back();
++        } else {
++            n++;
++        }
++    }
++    if (counted && (impl->open_checks & 0x7FF) == 0) {
++        LOG_INFO(HW_Memory,
++                 "direct writes: {} pages open now, {} opened so far, {} closed again idle, {} "
++                 "changed runs announced",
++                 pages.size(), impl->open_made, impl->open_closed, impl->open_announced);
++    }
++}
++
+ } // namespace Memory
+--- a/src/core/arm/dynarmic/arm_dynarmic.cpp
++++ b/src/core/arm/dynarmic/arm_dynarmic.cpp
+@@ -876,6 +876,16 @@
+             }
+         }
+         if (stop.reason == NATIVE_STOP_FAULT) {
++            // GammaOS (073): a page the renderer's cache has marked and holds nothing newer of
++            // is opened for direct writes, and the access is simply made again; one it holds
++            // newer data of, where the access can concern a surface, is written back and the
++            // access made again natively (a write then faults once more and opens the page).
++            if (memory.OpenCachedPageForWrite(stop.value) ||
++                memory.MakeCachedPageCurrent(stop.value)) {
++                continue;
++            }
++        }
++        if (stop.reason == NATIVE_STOP_FAULT) {
+             // (measuring: which memory the view leaves out that the guest keeps touching, and
+             // from which code)
+             static std::unordered_map<u32, u32> by_page, by_pc;
+--- a/src/video_core/gpu.cpp
++++ b/src/video_core/gpu.cpp
+@@ -1489,6 +1489,32 @@
+ Result GPU::Execute(const Service::GSP::Command& command) {
+     using Service::GSP::CommandId;
+ 
++    // GammaOS (073): what the game wrote directly into pages the cache has marked (open for
++    // direct writes) is announced before the GPU may read it. A game has to flush the data cache
++    // over memory it wrote before the GPU reads it, so a cache flush compares the open pages in
++    // the regions it names; one compare of every open page a refresh (VBlankCallback) catches a
++    // write no flush named. sys.gammaos.azahar_nano.flush_checks=0: every open page before every
++    // command but a cache flush or a fill.
++    static const bool by_flush = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("sys.gammaos.azahar_nano.flush_checks", v);
++        return v[0] != '0';
++    }();
++    if (!t_gpu_worker && by_flush && command.id == CommandId::CacheFlush) {
++        for (const auto& region : command.cache_flush.regions) {
++            if (region.size == 0) {
++                continue;
++            }
++            const auto start = VirtualToPhysicalAddress(region.address, region.size);
++            if (start) {
++                impl->memory.CheckDirectWrites(*start, *start + region.size, false);
++            }
++        }
++    } else if (!t_gpu_worker && !by_flush && command.id != CommandId::CacheFlush &&
++               command.id != CommandId::MemoryFill) {
++        impl->memory.CheckDirectWrites();
++    }
++
+     // Async GPU: a command list goes to the worker (its registers are written there, in
+     // order); in mode 2 the fills and transfers go the same way, so the queue keeps the GSP
+     // order. Every other command touches GPU state here and waits for the worker first.
+@@ -2799,10 +2825,14 @@
+     // for the GPU worker here (VideoCore::FrameSkip::drain_wait_us).
+     HostGpuLag::vblanks.fetch_add(1, std::memory_order_relaxed);
+     FrameSkip::NoteRefresh();
++    // (073: every page open for direct writes is compared once before the worker is waited for,
++    // and once after: see GPU::Execute)
++    impl->memory.CheckDirectWrites();
+     const auto drain_begin = std::chrono::steady_clock::now();
+     // The frame's command lists must be done before it is presented.
+     AsyncDrain();
+     FrameSkip::NoteWaitSince(FrameSkip::drain_wait_us, drain_begin);
++    impl->memory.CheckDirectWrites();
+     // (a frame left out for 8 refreshes with no top screen swap to end it: the game is not
+     // swapping that screen, e.g. only the bottom one changes; the frame's skip ends here, with
+     // the worker idle, or everything the game drew from then on would be left out)
+--- a/src/core/savestate.cpp
++++ b/src/core/savestate.cpp
+@@ -508,6 +508,8 @@
+     WaitSaveWriter();
+     // (native execution: the state holds the program's own code, not the patched sites)
+     Native::GiveCodeBack(*memory);
++    // (073: what the guest wrote into pages open for direct writes is announced first)
++    memory->CheckDirectWrites();
+ 
+     // GammaOS: only serializing needs the emulation stopped (1.3 s for Kirby: Planet Robobot's
+     // 295 MB). Compressing and writing run on a writer thread; the file is written under a
+@@ -639,6 +641,8 @@
+ std::vector<u8> System::SaveStateBuffer() const {
+     // (native execution: the state holds the program's own code, not the patched sites)
+     Native::GiveCodeBack(*memory);
++    // (073: what the guest wrote into pages open for direct writes is announced first)
++    memory->CheckDirectWrites();
+     CSTHeader header{};
+     header.filetype = header_magic_bytes;
+     header.program_id = title_id;
+--- a/src/video_core/rasterizer_cache/rasterizer_cache.h
++++ b/src/video_core/rasterizer_cache/rasterizer_cache.h
+@@ -1804,6 +1804,25 @@
+     if (dirty_regions.empty() || dirty_regions.find(flush_interval) == dirty_regions.end()) {
+         return;
+     }
++    // GammaOS (073): before GPU data is written back, what the guest wrote straight into pages
++    // open for direct writes is announced (invalidated here), so the GPU's stale copy does not
++    // overwrite those bytes (GammaOS: the Pokemon demo on the RG DS read a null out of its own
++    // heap after such a write back and jumped to 0). Every open page, once a write back is due.
++    {
++        PAddr lo = 0xFFFFFFFF, hi = 0;
++        for (const auto& [region, surface_id] : RangeFromInterval(dirty_regions, flush_interval)) {
++            if (flush_surface_id && surface_id != flush_surface_id) {
++                continue;
++            }
++            const Surface& owner = slot_surfaces[surface_id];
++            lo = std::min<PAddr>(lo, owner.addr);
++            hi = std::max<PAddr>(hi, owner.end);
++        }
++        if (lo < hi && memory.AnnounceDirectWritesIn(0, 0xFFFFFFFF) &&
++            (dirty_regions.empty() || dirty_regions.find(flush_interval) == dirty_regions.end())) {
++            return; // (what was due is invalidated now: nothing left to write back)
++        }
++    }
+     ++cache_epoch;
+     SurfaceRegions flushed_intervals;
+ 

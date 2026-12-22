@@ -1,0 +1,289 @@
+dArkOS: the cover map: accesses beside every cached surface wait for nothing (write_cells, read_cells)
+
+From GammaOS: the cover map and WriteMeetsSurface come with upstream GammaOS azahar-nano 1.0.9
+(GammaOS-1.5.1 sources), ReadMeetsSurface with gammaosnext's read_cells (GammaOS Next azahar-nano
+d8d57fd9, 2026-12-21); ported to this tree from their cover-map-excerpt.txt and read_cells.diff.
+
+Before: a page a cached surface shares with the game's own data (a framebuffer's first or last
+page, a texture's) is RasterizerCachedMemory, so every CPU access to any byte of it went through
+RasterizerFlushVirtualRegion: GPU::CpuAccess waited for all the GPU worker's queued work (async
+GPU), then the rasterizer flushed or invalidated the region. With native execution (049-052) the
+access faults and the recompiler carries it over, through the same path.
+
+Now MemorySystem keeps, per 64-byte cell of main and video memory, how many registered surfaces
+cover it (RasterizerNoteSurfaceBytes, called by RasterizerCache::RegisterSurface and
+UnregisterSurface; u16 counts for 256 MB + 6 MB, 8.2 MB, allocated at the first surface). In CheckRegion:
+- a write (FlushMode::Invalidate) whose cells no surface covers, to bytes no queued GPU job is
+  still to write (GpuHeld, patch 054), returns at once: nothing to invalidate, nothing to wait for;
+- a read (FlushMode::Flush) of up to 64 bytes under the same two conditions returns at once: no
+  surface holds newer data of them. A longer read (a service reading a buffer) waits as before.
+The counts are plain loads and stores (only the renderer's cache writes them, on one thread at a
+time); readers only test a count against zero. Eight counts at a time with NEON on aarch64.
+
+Left out for this tree: GammaOS's native handling of cached pages (OpenCachedPageForWrite, the
+MakeCachedPageCurrent retry, CheckDirectWrites and g_page_cover_generation, the open page's mask):
+here a native fault on a cached page still goes to the recompiler.
+
+Switches (environment, as the other azahar_nano ones): sys_gammaos_azahar_nano_write_cells=0,
+sys_gammaos_azahar_nano_read_cells=0 turn each shortcut off (every access to a cached page waits,
+as in 1.14); sys_gammaos_azahar_nano_cover_simd=0 the plain loop. Log: "writes to cached pages so
+far: ..." every 16384th write beside the surfaces, "reads of cached pages so far: ..." every 2^20th
+read.
+
+Measured on the RG52 Mini, 2026-12-21 (the 1.14 tree with this patch, built as the image does with
+the 1.14 profile; one core, both switches off against on, two rounds in swapped order, NCE on,
+malisx2, from the owner's states): the Luigi's Mansion remake in fast forward 141 % and 140 % ->
+157 % and 159 % (+12 %; the emulation thread 78 % -> 74 % of a core, the GPU 80 % -> 88 % busy);
+Super Mario 3D Land in fast forward 197/199 % -> 198/200 % (GPU-bound there), at the 60 fps limit
+the same CPU (RetroArch 71 % of a core). At the 60 fps limit the remake's RetroArch takes 85 % and
+84 % of a core -> 77 % and 77 %; Castlevania, Sonic Generations, Luigi's Mansion 2 and Sonic Lost
+World the same with and without. The picture, three screens per run at 3, 10 and 20 s after the
+state's load (the cold launches after their boot), six games, off against on: the same scenes, no
+fault; no crash lines, the owner's states unchanged.
+
+--- a/src/core/memory.h
++++ b/src/core/memory.h
+@@ -735,6 +735,11 @@
+     /// Emulation thread.
+     void RasterizerHoldRegion(PAddr start, u32 size, bool hold);
+ 
++    /// GammaOS: a surface the renderer caches begins (delta 1) or ends (delta -1) covering
++    /// these bytes. Kept by cells of 64 bytes, so that an access to a page a surface merely
++    /// shares with the game's own data can be told from an access to the surface.
++    void RasterizerNoteSurfaceBytes(PAddr start, u32 size, int delta);
++
+     /// GammaOS fastmem: the base of a 4 GB host view of `page_table`'s guest address space for
+     /// the JIT (created on first use and kept in sync with the table), or null when guest
+     /// memory cannot be mapped twice.
+--- a/src/core/memory.cpp
++++ b/src/core/memory.cpp
+@@ -13,6 +13,9 @@
+ #include <sys/mman.h>
+ #include <sys/syscall.h>
+ #include <sys/system_properties.h>
++#if defined(__aarch64__)
++#include <arm_neon.h>
++#endif
+ #include <unistd.h>
+ #include <boost/serialization/array.hpp>
+ #include <boost/serialization/binary_object.hpp>
+@@ -378,6 +381,9 @@
+ std::atomic<u32> g_gpu_held_pages{0};
+ std::atomic<u64> g_gpu_held_touches{0};
+ 
++bool WriteMeetsSurface(PAddr paddr, u32 size);
++bool ReadMeetsSurface(PAddr paddr, u32 size);
++
+ bool GpuHeld(PAddr start, u32 size) {
+     if (g_gpu_held_pages.load(std::memory_order_acquire) == 0 || size == 0) {
+         return false;
+@@ -728,9 +734,25 @@
+ 
+             // (an access to bytes a queued GPU job is still to write: counted for the hold log;
+             // CpuAccess waits for the worker, and the holds of what it finished end there)
+-            if (GpuHeld(physical_start, overlap_size)) {
++            const bool held = GpuHeld(physical_start, overlap_size);
++            if (held) {
+                 g_gpu_held_touches.fetch_add(1, std::memory_order_relaxed);
+             }
++            // GammaOS (azahar-nano 1.0.9): a write beside every cached surface, on a page one of
++            // them merely shares with the game's own data, is nothing the renderer has to hear
++            // of and nothing to wait for the GPU worker over (each such write waited for all its
++            // queued work). A write into bytes a queued GPU job is still to write waits as before.
++            if (mode == FlushMode::Invalidate && !held &&
++                !WriteMeetsSurface(physical_start, overlap_size)) {
++                return;
++            }
++            // gammaosnext (21.12.2026): the same for a read of up to 64 bytes: no surface holds
++            // newer data of them (Super Mario 3D Land keeps some of its own right before the top
++            // screen's framebuffer and right after the bottom screen's).
++            if (mode == FlushMode::Flush && !held &&
++                !ReadMeetsSurface(physical_start, overlap_size)) {
++                return;
++            }
+             auto* rasterizer = renderer.Rasterizer();
+             system.GPU().CpuAccess(physical_start, overlap_size, mode != FlushMode::Invalidate,
+                                    mode != FlushMode::Flush);
+@@ -1868,4 +1890,164 @@
+     return impl->dsp_ram.get() + offset;
+ }
+ 
++// GammaOS (azahar-nano 1.0.9): how many cached surfaces cover each 64 byte cell of main and video
++// memory. Written by the thread the renderer's cache runs on, read by the emulation thread; a count
++// read a moment early or late is the same race a write against a draw in flight always was.
++// sys_gammaos_azahar_nano_write_cells=0 / _read_cells=0: off (every access to a cached page waits
++// for the GPU worker, as in 1.14); _cover_simd=0: the plain loop.
++namespace {
++constexpr u32 kCellBits = 6;
++constexpr std::size_t kMainCells = FCRAM_N3DS_SIZE >> kCellBits;
++constexpr std::size_t kVideoCells = VRAM_SIZE >> kCellBits;
++std::unique_ptr<std::atomic<u16>[]> g_cover_counts;
++std::atomic<bool> g_cover_ready{false};
++std::atomic<u64> g_writes_beside_surfaces{0}, g_writes_into_surfaces{0};
++std::atomic<u64> g_reads_beside_surfaces{0}, g_reads_into_surfaces{0};
++
++bool CellIndex(PAddr paddr, std::size_t& index) {
++    if (paddr >= FCRAM_PADDR && paddr < FCRAM_N3DS_PADDR_END) {
++        index = (paddr - FCRAM_PADDR) >> kCellBits;
++        return true;
++    }
++    if (paddr >= VRAM_PADDR && paddr < VRAM_PADDR_END) {
++        index = kMainCells + ((paddr - VRAM_PADDR) >> kCellBits);
++        return true;
++    }
++    return false;
++}
++
++/// Whether a write of these bytes can concern a cached surface: it lies in a cell one covers,
++/// or outside what the cells describe.
++bool WriteMeetsSurface(PAddr paddr, u32 size) {
++    static const bool on = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("sys.gammaos.azahar_nano.write_cells", v);
++        return v[0] != '0';
++    }();
++    if (!on || size == 0 || !g_cover_ready.load(std::memory_order_acquire)) {
++        return true;
++    }
++    std::size_t first = 0, last = 0;
++    if (!CellIndex(paddr, first) || !CellIndex(paddr + size - 1, last) || last < first) {
++        return true;
++    }
++    for (std::size_t i = first; i <= last; i++) {
++        if (g_cover_counts[i].load(std::memory_order_relaxed) != 0) {
++            g_writes_into_surfaces.fetch_add(1, std::memory_order_relaxed);
++            return true;
++        }
++    }
++    if ((g_writes_beside_surfaces.fetch_add(1, std::memory_order_relaxed) & 0x3FFF) == 0x3FFF) {
++        LOG_INFO(HW_Memory, "writes to cached pages so far: {} beside every surface, {} into one",
++                 g_writes_beside_surfaces.load(), g_writes_into_surfaces.load());
++    }
++    return false;
++}
++
++/// Whether a CPU read of these bytes can concern a cached surface, as WriteMeetsSurface for a
++/// write: no surface covers the cells they lie in, so none holds newer data of them and the read
++/// has nothing to wait for. Only for a single access (up to 64 bytes): a service reading a
++/// buffer still waits as before.
++bool ReadMeetsSurface(PAddr paddr, u32 size) {
++    static const bool on = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("sys.gammaos.azahar_nano.read_cells", v);
++        return v[0] != '0';
++    }();
++    if (!on || size == 0 || size > 64 || !g_cover_ready.load(std::memory_order_acquire)) {
++        return true;
++    }
++    std::size_t first = 0, last = 0;
++    if (!CellIndex(paddr, first) || !CellIndex(paddr + size - 1, last) || last < first) {
++        return true;
++    }
++    for (std::size_t i = first; i <= last; i++) {
++        if (g_cover_counts[i].load(std::memory_order_relaxed) != 0) {
++            g_reads_into_surfaces.fetch_add(1, std::memory_order_relaxed);
++            return true;
++        }
++    }
++    if ((g_reads_beside_surfaces.fetch_add(1, std::memory_order_relaxed) & 0xFFFFF) == 0xFFFFF) {
++        LOG_INFO(HW_Memory, "reads of cached pages so far: {} beside every surface, {} into one",
++                 g_reads_beside_surfaces.load(), g_reads_into_surfaces.load());
++    }
++    return false;
++}
++} // Anonymous namespace
++
++void MemorySystem::RasterizerNoteSurfaceBytes(PAddr start, u32 size, int delta) {
++    if (size == 0) {
++        return;
++    }
++    if (!g_cover_ready.load(std::memory_order_acquire)) {
++        static std::mutex make;
++        std::scoped_lock lock{make};
++        if (!g_cover_ready.load(std::memory_order_acquire)) {
++            g_cover_counts = std::make_unique<std::atomic<u16>[]>(kMainCells + kVideoCells);
++            g_cover_ready.store(true, std::memory_order_release);
++        }
++    }
++    std::size_t first = 0, last = 0;
++    if (!CellIndex(start, first) || !CellIndex(start + size - 1, last) || last < first) {
++        return;
++    }
++    // Only the renderer's cache writes these counts, and it runs on one thread at a time (the GPU
++    // worker, or the emulation thread without one): a plain load and store per cell. Readers on
++    // other threads only ever test a count against zero. The NEON loop: eight counts at a time
++    // (an aligned 16-bit store is whole for a reader on these CPUs, vector stores included).
++    static const bool simd = [] {
++        char v[PROP_VALUE_MAX] = {};
++        __system_property_get("sys.gammaos.azahar_nano.cover_simd", v);
++        return v[0] != '0';
++    }();
++    static_assert(sizeof(std::atomic<u16>) == sizeof(u16) && std::atomic<u16>::is_always_lock_free);
++    if (simd) {
++        u16* const counts = reinterpret_cast<u16*>(g_cover_counts.get());
++#if defined(__aarch64__)
++        u16* const run = counts + first;
++        const std::size_t n = last - first + 1;
++        const uint16x8_t one = vdupq_n_u16(1);
++        std::size_t i = 0;
++        if (delta > 0) {
++            for (; i + 8 <= n; i += 8) {
++                vst1q_u16(run + i, vaddq_u16(vld1q_u16(run + i), one));
++            }
++            for (; i < n; i++) {
++                run[i] = static_cast<u16>(run[i] + 1);
++            }
++        } else {
++            for (; i + 8 <= n; i += 8) {
++                vst1q_u16(run + i, vqsubq_u16(vld1q_u16(run + i), one));
++            }
++            for (; i < n; i++) {
++                const u16 now = run[i];
++                run[i] = static_cast<u16>(now - (now != 0 ? 1 : 0));
++            }
++        }
++        return;
++#else
++        if (delta > 0) {
++            for (std::size_t i = first; i <= last; i++) {
++                counts[i] = static_cast<u16>(counts[i] + 1);
++            }
++        } else {
++            for (std::size_t i = first; i <= last; i++) {
++                const u16 now = counts[i];
++                counts[i] = static_cast<u16>(now - (now != 0 ? 1 : 0));
++            }
++        }
++        return;
++#endif
++    }
++    for (std::size_t i = first; i <= last; i++) {
++        auto& count = g_cover_counts[i];
++        const u16 now = count.load(std::memory_order_relaxed);
++        if (delta > 0) {
++            count.store(static_cast<u16>(now + 1), std::memory_order_relaxed);
++        } else if (now != 0) {
++            count.store(static_cast<u16>(now - 1), std::memory_order_relaxed);
++        }
++    }
++}
++
+ } // namespace Memory
+--- a/src/video_core/rasterizer_cache/rasterizer_cache.h
++++ b/src/video_core/rasterizer_cache/rasterizer_cache.h
+@@ -2026,6 +2026,7 @@
+                "Trying to register an already registered surface");
+ 
+     surface.flags |= SurfaceFlagBits::Registered;
++    memory.RasterizerNoteSurfaceBytes(surface.addr, surface.size, 1);
+     UpdatePagesCachedCount(surface.addr, surface.size, 1);
+     ForEachPage(surface.addr, surface.size,
+                 [this, surface_id](u64 page) { page_table[page].push_back(surface_id); });
+@@ -2039,6 +2040,7 @@
+                "Trying to unregister an already unregistered surface");
+ 
+     surface.flags &= ~SurfaceFlagBits::Registered;
++    memory.RasterizerNoteSurfaceBytes(surface.addr, surface.size, -1);
+     UpdatePagesCachedCount(surface.addr, surface.size, -1);
+     ForEachPage(surface.addr, surface.size, [this, surface_id](u64 page) {
+         const auto page_it = page_table.find(page);
