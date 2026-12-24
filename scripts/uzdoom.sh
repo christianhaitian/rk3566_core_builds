@@ -77,7 +77,7 @@ TAG="5.0.4"
          mkdir build
          cd build
 
-         export CFLAGS="-O3 -march=armv8-a -mtune=cortex-a55 -fomit-frame-pointer -DNDEBUG"
+         export CFLAGS="-O3 -mcpu=cortex-a55 -fomit-frame-pointer -DNDEBUG"
          export CXXFLAGS="$CFLAGS"
          export LDFLAGS="-Wl,--as-needed"
          cmake -G Ninja \
@@ -88,7 +88,7 @@ TAG="5.0.4"
                -DCMAKE_CXX_FLAGS_RELEASE="$CXXFLAGS" \
                -DCMAKE_EXE_LINKER_FLAGS="$LDFLAGS" \
                -DHAVE_GLES2=ON \
-               -DHAVE_VULKAN=OFF \
+               -DHAVE_VULKAN=ON \
                -DUSE_PCH=OFF \
                -DPK3_QUIET_ZIPDIR=ON \
                -DCMAKE_C_COMPILER_LAUNCHER=ccache \
