@@ -61,10 +61,10 @@ TAG="v2.7"
           export CC="$(command -v clang)"
           export CXX="$(command -v clang++)"
 
-          xz -dc "${cur_wd}/pgo/flycast-${TAG}.profdata.xz" > "${cur_wd}/flycast/flycast.profdata"
+          xz -dc "${cur_wd}/pgo/flycast-${TAG}.profdata.xz" > "${cur_wd}/flycastlr/flycast.profdata"
 
           CFLAGS="-O3 -mcpu=cortex-a55+crc+crypto -mno-outline-atomics -fno-plt -fno-strict-aliasing -flto=thin"
-          CFLAGS+=" -fprofile-use=${cur_wd}/flycast/flycast.profdata -mllvm -static-func-full-module-prefix=false"
+          CFLAGS+=" -fprofile-use=${cur_wd}/flycastlr/flycast.profdata -mllvm -static-func-full-module-prefix=false"
           CFLAGS+=" -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date -Wno-backend-plugin"
 
 	  export CXXFLAGS="${CFLAGS}"
