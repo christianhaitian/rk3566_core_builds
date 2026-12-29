@@ -1,0 +1,26 @@
+dArkOS: the shader JIT's far calls load the absolute address (ROCKNIX)
+
+ROCKNIX's azahar-lr 0000 (from its PR #3516, 2026-11-18): the ARM64 PICA shader JIT is generated into
+a std::vector (oaknut::VectorCodeGenerator, with no execution address: its xptr counts from 0) and
+copied into executable memory afterwards (JitShader::Compile, memcpy into code_mem). CallFarFunction's
+MOVP2R picks ADR or ADRP+ADD when the target lies within 1 MiB or 4 GiB of that xptr, which is
+relative to the vector, not to where the code runs: after the copy X16 points elsewhere. It calls
+Emit (geometry shader EMIT) and LogCritical. On ROCKNIX's standalone Azahar on an RG DS (RK3566) the
+emulation thread crashed with PC == X16 in rw-p memory. The address is now loaded with MOV.
+Here the core is a shared library mapped far above 4 GiB, where MOVP2R already chose MOV, so the
+code it makes does not change; this keeps it right wherever the library is loaded.
+
+diff -ruN a/src/common/aarch64/oaknut_util.h b/src/common/aarch64/oaknut_util.h
+--- a/src/common/aarch64/oaknut_util.h
++++ b/src/common/aarch64/oaknut_util.h
+@@ -44,7 +44,9 @@
+     // X16(IP0) and X17(IP1) is the standard veneer register
+     // LR is also available as an intermediate register
+     // https://developer.arm.com/documentation/102374/0101/Procedure-Call-Standard
+-    code.MOVP2R(oaknut::util::X16, reinterpret_cast<const void*>(f));
++    // dArkOS (074, from ROCKNIX): this code is copied to executable memory afterwards; keep the
++    // target relocation-independent (MOVP2R's ADR/ADRP would be relative to the vector).
++    code.MOV(oaknut::util::X16, reinterpret_cast<std::uintptr_t>(f));
+     code.BLR(oaknut::util::X16);
+ }
+ 

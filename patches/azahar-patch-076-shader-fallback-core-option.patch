@@ -1,0 +1,81 @@
+dArkOS: Shader Compile Fallback as a core option (ROCKNIX)
+
+ROCKNIX's azahar-lr 0119 (Noxwell, 2026-12-21), on this series: GammaOS's hybrid shaders
+(persist.gammaos.azahar_nano.hybrid on GammaOS) as the libretro core option Shader Compile Fallback,
+in the graphics category, for what a Vulkan draw does while its pipeline compiles:
+- Skip (the default, what the core did so far): the draw is left out for the few frames until the
+  quick software-path pipeline is built (about 55 ms), while the full one builds in the background;
+- Ubershader: it is drawn with the fragment ubershader instead (nothing missing, slower);
+- Wait: hybrid shaders off; the game waits for every new pipeline, or with Async Shader Compilation
+  (on by default) the draw is left out until its full pipeline is built.
+The values are read with the other options, so a change applies at once (they are read at every
+draw). The environment variable persist_gammaos_azahar_nano_hybrid (patch 002) still decides when it
+is set, as before.
+
+diff -ruN a/src/citra_libretro/core_settings.cpp b/src/citra_libretro/core_settings.cpp
+--- a/src/citra_libretro/core_settings.cpp
++++ b/src/citra_libretro/core_settings.cpp
+@@ -75,6 +75,8 @@
+ // dArkOS: GammaOS's switches persist.gammaos.azahar_nano.stereo_skip and async_gpu_flush_lag
+ static constexpr const char* stereo_skip = "citra_stereo_skip";
+ static constexpr const char* gpu_flush_lag = "citra_gpu_flush_lag";
++// dArkOS (076): GammaOS's switch persist.gammaos.azahar_nano.hybrid
++static constexpr const char* shader_fallback = "citra_shader_fallback";
+ static constexpr const char* use_disk_shader_cache = citra_setting(BaseKeys::use_disk_shader_cache);
+ static constexpr const char* resolution_factor = citra_setting(BaseKeys::resolution_factor);
+ static constexpr const char* texture_filter = citra_setting(BaseKeys::texture_filter);
+@@ -484,6 +486,26 @@
+         "auto"
+     },
+     {
++        config::graphics::shader_fallback,
++        "Shader Compile Fallback",
++        "Shader Compile Fallback",
++        "What a draw does while its shader pipeline is still compiling (Vulkan). Skip: it is "
++        "left out for the few frames until a quick pipeline is built (no stutter; parts of the "
++        "picture can be missing for a moment). Ubershader: it is drawn with a generic fragment "
++        "shader instead (nothing missing, slower). Wait: without Async Shader Compilation the "
++        "game waits for every new pipeline (stutter); with it, the draw is left out until its "
++        "full pipeline is built.",
++        nullptr,
++        config::category::graphics,
++        {
++            { "skip", "Skip" },
++            { "uber", "Ubershader" },
++            { "wait", "Wait" },
++            { nullptr, nullptr }
++        },
++        "skip"
++    },
++    {
+         config::graphics::frame_skip,
+         "Frame Skip",
+         "Frame Skip",
+@@ -1153,6 +1175,19 @@
+                       : std::atoi(lag.c_str());
+ }
+ 
++/// dArkOS (076): what a draw does while its pipeline compiles, GammaOS's hybrid shaders: skip
++/// (the default, as before), uber or wait. The environment variable of patch 002,
++/// persist_gammaos_azahar_nano_hybrid (0, 1 or uber), still decides when set: the Vulkan
++/// rasterizer applies it when it is made (ApplyHybridProp), and this leaves the values alone.
++static void ParseShaderFallback() {
++    if (std::getenv("persist_gammaos_azahar_nano_hybrid") != nullptr) {
++        return;
++    }
++    const std::string mode = LibRetro::FetchVariable(config::graphics::shader_fallback, "skip");
++    Settings::values.gammaos_hybrid_shaders = mode != "wait";
++    Settings::values.gammaos_hybrid_uber = mode == "uber";
++}
++
+ void SetTitle(u64 program_id) {
+     settings.program_id = program_id;
+     ParseStereoSwitches();
+@@ -1203,6 +1238,7 @@
+     Settings::values.gammaos_jit_warmup = true;
+ 
+     ParseStereoSwitches();
++    ParseShaderFallback();
+ 
+     // dArkOS (068): the frame skip reads it at each frame.
+     VideoCore::FrameSkip::setting.store(

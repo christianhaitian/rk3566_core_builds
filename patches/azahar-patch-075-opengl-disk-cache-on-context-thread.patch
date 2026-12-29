@@ -1,0 +1,31 @@
+dArkOS: OpenGL loads its disk shader cache on the context's thread (ROCKNIX)
+
+ROCKNIX's azahar-lr 0118 (Noxwell, 2026-12-21): patch 027 loads the disk shader cache on a thread of
+its own, with RetroArch's progress message meanwhile. That is right for Vulkan, whose pipelines are
+built by workers, but RetroArch's OpenGL context is current only on the thread that runs the core
+(context_reset, retro_run): the cache's GL calls ran on a thread without a context. With the
+OpenGL renderer (Graphics API "OpenGL", or the gl video driver; this console's default is vulkan)
+the cache is loaded in do_load_game again, on the context's thread, as before 027 (no progress
+message there). Vulkan keeps the thread.
+
+diff -ruN a/src/citra_libretro/citra_libretro.cpp b/src/citra_libretro/citra_libretro.cpp
+--- a/src/citra_libretro/citra_libretro.cpp
++++ b/src/citra_libretro/citra_libretro.cpp
+@@ -576,8 +576,15 @@
+     Core::System::GetInstance().GPU().ApplyPerProgramSettings(program_id);
+ 
+     if (Settings::values.use_disk_shader_cache) {
+-        // dArkOS: on a thread, from the first retro_run (DiskLoad)
+-        DiskLoad::pending = true;
++        if (Settings::values.graphics_api.GetValue() == Settings::GraphicsAPI::OpenGL) {
++            // dArkOS (075, from ROCKNIX): the GL context is current only on this thread, so
++            // OpenGL loads its cache here, as before 027.
++            Core::System::GetInstance().GPU().Renderer().Rasterizer()->LoadDefaultDiskResources(
++                false, nullptr);
++        } else {
++            // dArkOS: on a thread, from the first retro_run (DiskLoad)
++            DiskLoad::pending = true;
++        }
+     }
+ 
+     setup_memory_maps();

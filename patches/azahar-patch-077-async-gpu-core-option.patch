@@ -1,0 +1,106 @@
+dArkOS: Async GPU as a core option (ROCKNIX)
+
+ROCKNIX's azahar-lr 0120 (Noxwell, 2026-12-21), on this series: GammaOS's asynchronous GPU as the
+libretro core option Async GPU, in the graphics category: Auto (the default: GammaOS's, mode 3 on the
+Mali devices, so on here, off elsewhere), Enabled (mode 3, the GSP writes and commands on the worker,
+interrupts raised at submit) or Disabled (the GPU on the emulation thread). Noxwell measured it on an
+RG DDS: Luigi's Mansion 2 at 3x internal resolution 89-90 % with it off, 98-99 % with it on (the
+emulation thread waited on texture readbacks); in games that seldom read back it cost about 2 ms a
+frame and some presented frames.
+ROCKNIX's version sets or unsets the environment variable sys_gammaos_azahar_nano_async_gpu from the
+option. Here the option goes to Settings::values.gammaos_async_gpu and GPU::AsyncModeFromProps takes
+it after the environment, so the variables (sys_, then persist_gammaos_azahar_nano_async_gpu) still
+decide for tests (KNOWN-ISSUES), and the environment is not changed while the game's threads read it.
+The mode is chosen when a game starts (the GPU is made), so a change takes effect at its next start.
+
+diff -ruN a/src/citra_libretro/core_settings.cpp b/src/citra_libretro/core_settings.cpp
+--- a/src/citra_libretro/core_settings.cpp
++++ b/src/citra_libretro/core_settings.cpp
+@@ -77,6 +77,8 @@
+ static constexpr const char* gpu_flush_lag = "citra_gpu_flush_lag";
+ // dArkOS (076): GammaOS's switch persist.gammaos.azahar_nano.hybrid
+ static constexpr const char* shader_fallback = "citra_shader_fallback";
++// dArkOS (077): GammaOS's switch sys.gammaos.azahar_nano.async_gpu
++static constexpr const char* async_gpu = "citra_async_gpu";
+ static constexpr const char* use_disk_shader_cache = citra_setting(BaseKeys::use_disk_shader_cache);
+ static constexpr const char* resolution_factor = citra_setting(BaseKeys::resolution_factor);
+ static constexpr const char* texture_filter = citra_setting(BaseKeys::texture_filter);
+@@ -506,6 +508,24 @@
+         "skip"
+     },
+     {
++        config::graphics::async_gpu,
++        "Async GPU",
++        "Async GPU",
++        "Run the game's GPU commands on a worker thread, so the emulated CPU does not wait while "
++        "a picture is read back. Faster in games that read back often; in games that do not it "
++        "costs some CPU and can drop a few frames. Auto: on with the Mali driver (this console), "
++        "else off. Takes effect at the next start of a game.",
++        nullptr,
++        config::category::graphics,
++        {
++            { "auto", "Auto" },
++            { config::enabled, "Enabled" },
++            { config::disabled, "Disabled" },
++            { nullptr, nullptr }
++        },
++        "auto"
++    },
++    {
+         config::graphics::frame_skip,
+         "Frame Skip",
+         "Frame Skip",
+@@ -1188,6 +1208,17 @@
+     Settings::values.gammaos_hybrid_uber = mode == "uber";
+ }
+ 
++/// dArkOS (077): the asynchronous GPU, GammaOS's mode 3 (interrupts raised at submit) when Enabled,
++/// off when Disabled, GammaOS's default at Auto (3 on the Mali devices). GPU::AsyncModeFromProps
++/// reads it when a game starts, after the environment variables of patch 002
++/// (sys_gammaos_azahar_nano_async_gpu, then persist_), which still decide for tests.
++static void ParseAsyncGpu() {
++    const std::string mode = LibRetro::FetchVariable(config::graphics::async_gpu, "auto");
++    Settings::values.gammaos_async_gpu = mode == config::enabled    ? 3
++                                         : mode == config::disabled ? 0
++                                                                    : -1;
++}
++
+ void SetTitle(u64 program_id) {
+     settings.program_id = program_id;
+     ParseStereoSwitches();
+@@ -1239,6 +1270,7 @@
+ 
+     ParseStereoSwitches();
+     ParseShaderFallback();
++    ParseAsyncGpu();
+ 
+     // dArkOS (068): the frame skip reads it at each frame.
+     VideoCore::FrameSkip::setting.store(
+diff -ruN a/src/common/settings.h b/src/common/settings.h
+--- a/src/common/settings.h
++++ b/src/common/settings.h
+@@ -673,6 +673,9 @@
+     // Read at every display transfer and cache flush, so a change applies at once.
+     std::atomic<int> gammaos_stereo_skip{-1};
+     std::atomic<int> gammaos_async_gpu_flush_lag{-1};
++    // dArkOS: the libretro core option Async GPU (azahar-patch-077): 3 Enabled, 0 Disabled, -1 Auto
++    // (GammaOS's default). Read when a game starts (GPU::AsyncModeFromProps), after the environment.
++    std::atomic<int> gammaos_async_gpu{-1};
+     // dArkOS: the libretro core option for native execution (azahar-patch-052): 1 Enabled,
+     // 0 Disabled. Read when a game starts (Core::Native, native_link.cpp: Wanted).
+     std::atomic<int> gammaos_nce{1};
+diff -ruN a/src/video_core/gpu.cpp b/src/video_core/gpu.cpp
+--- a/src/video_core/gpu.cpp
++++ b/src/video_core/gpu.cpp
+@@ -1281,6 +1281,11 @@
+     if (v[0] >= '0' && v[0] <= '3') {
+         return v[0] - '0';
+     }
++    // dArkOS (077): the core option Async GPU when it is not at Auto
++    const int option = Settings::values.gammaos_async_gpu.load(std::memory_order_relaxed);
++    if (option >= 0 && option <= 3) {
++        return option;
++    }
+     return Common::GammaOS::IsMaliDevice() ? 3 : 0;
+ }
+ 
