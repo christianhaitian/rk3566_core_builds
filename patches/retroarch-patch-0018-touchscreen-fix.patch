@@ -1,0 +1,23 @@
+diff --git a/input/drivers/udev_input.c b/input/drivers/udev_input.c
+index e12b536b..2f183815 100644
+--- a/input/drivers/udev_input.c
++++ b/input/drivers/udev_input.c
+@@ -2402,7 +2402,7 @@ static void udev_report_touch(udev_input_t *udev, udev_input_device_t *dev)
+             /* Simulated pointer */
+             /* Release the pointer only after all contacts are released */
+             if (touch->pointer_enabled)
+-               touch->pointer_btn_pp = (touch->staging_active == 0);
++               touch->pointer_btn_pp = (touch->staging_active > 0);
+ 
+             /* Mouse section */
+             if (touch->mouse_enabled)
+@@ -3081,8 +3081,7 @@ static int16_t udev_input_touch_state(
+ 
+       case RETRO_DEVICE_POINTER:
+       case RARCH_DEVICE_POINTER_SCREEN:
+-         screen = (device == RARCH_DEVICE_MOUSE_SCREEN);
+-         break;
++         screen = (device == RARCH_DEVICE_POINTER_SCREEN);
+          switch (id)
+          {
+             case RETRO_DEVICE_ID_POINTER_X:
